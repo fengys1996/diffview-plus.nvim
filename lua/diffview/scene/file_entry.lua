@@ -10,12 +10,9 @@ local RevType = lazy.access("diffview.vcs.rev", "RevType") ---@type RevType|Lazy
 local config = lazy.require("diffview.config") ---@module "diffview.config"
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
 
-local api = vim.api
 local pl = lazy.access(utils, "path") --[[@as PathLib ]]
 
 local M = {}
-
-local fstat_cache = {}
 
 ---Safely evaluate a layout's should_null predicate. Returns false if the
 ---call errors so that a broken predicate never accidentally nulls a file.
@@ -204,48 +201,9 @@ function FileEntry:convert_layout(target_layout)
   self:update_merge_context()
 end
 
----@param stat? table
-function FileEntry:validate_stage_buffers(stat)
-  stat = stat or pl:stat(pl:join(self.adapter.ctx.dir, "index"))
-  local cached_stat = utils.tbl_access(fstat_cache, { self.adapter.ctx.toplevel, "index" })
-
-  if stat and (not cached_stat or cached_stat.mtime < stat.mtime.sec) then
-    for _, f in ipairs(self.layout:files()) do
-      if f.rev.type == RevType.STAGE and f:is_valid() then
-        if f.rev.stage > 0 then
-          -- We only care about stage 0 here
-          f:dispose_buffer()
-        else
-          local is_modified = vim.bo[f.bufnr].modified
-
-          if f.blob_hash then
-            -- `new_hash` is nil when the path no longer has a stage-0 blob at
-            -- all (e.g. a newly added file that was unstaged, leaving it
-            -- untracked). That is a content change like any other: the buffer
-            -- still shows the old staged blob and must be invalidated.
-            local new_hash = self.adapter:file_blob_hash(f.path)
-
-            if new_hash ~= f.blob_hash then
-              if is_modified then
-                utils.warn(
-                  (
-                    "A file was changed in the index since you started editing it!"
-                    .. " Be careful not to lose any staged changes when writing to this buffer: %s"
-                  ):format(api.nvim_buf_get_name(f.bufnr))
-                )
-              else
-                f:dispose_buffer()
-              end
-            end
-          elseif not is_modified then
-            -- Should be very rare that we don't have an index-buffer's blob
-            -- hash. But in that case, we can't warn the user when a file
-            -- changes in the index while they're editing its index buffer.
-            f:dispose_buffer()
-          end
-        end
-      end
-    end
+function FileEntry:validate_stage_buffers()
+  for _, file in ipairs(self.layout:files()) do
+    file:validate_stage_buffer()
   end
 end
 
@@ -290,22 +248,6 @@ end
 ---@return boolean
 function FileEntry:is_null_entry()
   return self.path == "null" and self.layout:get_main_win().file == File.NULL_FILE
-end
-
----@static
----@param adapter VCSAdapter
-function FileEntry.update_index_stat(adapter, stat)
-  stat = stat or pl:stat(pl:join(adapter.ctx.toplevel, "index"))
-
-  if stat then
-    if not fstat_cache[adapter.ctx.toplevel] then
-      fstat_cache[adapter.ctx.toplevel] = {}
-    end
-
-    fstat_cache[adapter.ctx.toplevel].index = {
-      mtime = stat.mtime.sec,
-    }
-  end
 end
 
 ---@class FileEntry.with_layout.Opt : FileEntry.init.Opt

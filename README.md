@@ -56,6 +56,9 @@ Plug 'dlyongemallo/diffview-plus.nvim'
 :DiffviewClose             " Close the current diffview
 ```
 
+After running Git in a terminal, press `r` in the file panel or run
+`:DiffviewRefresh` to see the changes.
+
 Press `g?` in any diffview buffer to see all available keymaps.
 
 See [USAGE.md](USAGE.md) for detailed guides on PR review, stash inspection,
@@ -183,7 +186,7 @@ PR review, merge conflicts, file history, and more.
 - **[Telescope](https://github.com/nvim-telescope/telescope.nvim)** — Select
   branches or commits interactively. See [RECIPES.md](RECIPES.md) for setup.
 - **[gitsigns.nvim](https://github.com/lewis6991/gitsigns.nvim)** — When
-  installed and `watch_index` is enabled (the default), the file panel
+  installed, the file panel
   refreshes instantly after staging or unstaging hunks via gitsigns.
 - **[gitgraph.nvim](https://github.com/isakbm/gitgraph.nvim)** — Draws
   a commit graph and can open the commit (or a visual range) under the

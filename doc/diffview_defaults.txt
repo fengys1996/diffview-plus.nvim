@@ -32,7 +32,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
     use_icons = true,         -- Requires nvim-web-devicons or mini.icons
     show_help_hints = true,   -- Show hints for how to open the help panel
     show_root_path = true,    -- Show repository root path in panel headers.
-    watch_index = true,       -- Update views and index buffers when the git index changes.
+    watch_index = false,       -- Update views and index buffers when the git index changes.
     hide_merge_artifacts = false, -- Hide merge artifact files (*.orig, *.BACKUP.*, *.BASE.*, *.LOCAL.*, *.REMOTE.*)
     auto_close_on_empty = false, -- Close diffview when it holds no files
     wrap_entries = true,      -- Wrap around when navigating past the first/last file entry.
@@ -308,6 +308,7 @@ DEFAULT CONFIG                                  *diffview.defaults*
         { "n", "<C-w>T",        actions.open_in_new_tab,                { desc = "Open diffview in a new tab" } },
         { "n", "i",              actions.listing_style,                  { desc = "Toggle between 'list' and 'tree' views" } },
         { "n", "f",              actions.toggle_flatten_dirs,            { desc = "Flatten empty subdirectories in tree listing style" } },
+        { "n", "r",              actions.refresh_files,                  { desc = "Update stats and entries in the file list" } },
         { "n", "R",              actions.refresh_files,                  { desc = "Update stats and entries in the file list" } },
         { "n", "<leader>e",      actions.focus_files,                    { desc = "Bring focus to the file panel" } },
         { "n", "<leader>b",      actions.toggle_files,                   { desc = "Toggle the file panel" } },

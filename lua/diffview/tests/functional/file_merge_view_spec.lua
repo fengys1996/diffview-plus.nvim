@@ -301,6 +301,38 @@ describe("diffview.scene.views.diff.file_merge_view", function()
       return nil
     end
 
+    it("recounts conflicts edited in another tab on return", function()
+      local conflict = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n"
+      local output = tmpfile(conflict)
+      local left, right = tmpfile("ours\n"), tmpfile("theirs\n")
+      local other_tab = vim.api.nvim_get_current_tabpage()
+      local view
+      local ok, err = pcall(function()
+        require("diffview").merge_files({ output, left, right })
+        view = lib.get_current_view()
+        assert.is_true(vim.wait(3000, function()
+          local entry = view.cur_entry
+          return entry and entry.opened and entry.stats and entry.stats.conflicts == 1
+        end))
+        local buf = view.cur_layout:get_main_win().file.bufnr
+        vim.api.nvim_set_current_tabpage(other_tab)
+        vim.api.nvim_win_set_buf(0, buf)
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "resolved" })
+        vim.cmd("write")
+        vim.api.nvim_set_current_tabpage(view.tabpage)
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_entry.stats.conflicts == 0
+        end))
+      end)
+      helpers.close_view(view)
+      os.remove(output)
+      os.remove(left)
+      os.remove(right)
+      if not ok then
+        error(err)
+      end
+    end)
+
     it("guards `do` on every diff-layout window before returning", function()
       local output = tmpfile("<<<<<<< HEAD\nc\n=======\ne\n>>>>>>> what\n")
       local base = tmpfile("a\n")

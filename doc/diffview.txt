@@ -27,14 +27,10 @@ opens in its own tabpage. To close and dispose of a Diffview, call
 current tabpage. `:DiffviewClose` and `:DiffviewToggle` abort if any stage
 buffer has unsaved edits; use `:DiffviewClose!` to discard them, or `:write`
 the buffer first to apply them to the index.
-Diffviews are automatically updated:
-
-        • Every time you enter a Diffview
-        • Whenever `.git/index` changes.
-        • On |BufWritePost|
-        • On |User_FugitiveChanged|
-
-Updates are not run unless the current tabpage is a Diffview.
+After an external Git command, press `r` in the file panel or run
+|:DiffviewRefresh|. Diffview updates after staging, unstaging, or saving in
+the view. Returning to its tab updates a view with a known pending change.
+Set |diffview-config-watch_index| to enable polling for external index changes.
 
 NOTE: Familiarize yourself with |diff-mode|. This plugin assumes you're
 familiar with all the features already provided by nvim's builtin diff-mode.
@@ -778,9 +774,9 @@ show_root_path                                  *diffview-config-show_root_path*
         headers.
 
 watch_index                                     *diffview-config-watch_index*
-        Type: `boolean`, Default: `true`
+        Type: `boolean`, Default: `false`
 
-        Update views and index buffers when the git index changes.
+        Poll for external changes to the Git index.
 
 hide_merge_artifacts                            *diffview-config-hide_merge_artifacts*
         Type: `boolean`, Default: `false`
@@ -2917,7 +2913,7 @@ X                       Revert the selected file entry to the state from the
                         again.
 
                                                 *diffview-maps-refresh_files*
-R                       Update the stats and entries in the file list. To
+r, R                    Update the stats and entries in the file list. To
                         also force-reload stage buffers (discarding any
                         unsaved edits in them), run |:DiffviewRefresh|! or
                         bind a separate key to

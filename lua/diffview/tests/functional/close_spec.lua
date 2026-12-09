@@ -80,7 +80,7 @@ describe("diffview.close", function()
     local file = {
       path = "foo.txt",
       layout = {
-        files = function()
+        owned_files = function()
           return { { rev = { type = RevType.STAGE }, bufnr = bufnr } }
         end,
       },

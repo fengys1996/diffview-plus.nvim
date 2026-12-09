@@ -251,6 +251,30 @@ Diff1Inline.use_entry = async.void(function(self, entry, is_cancelled)
   end
 end)
 
+---@override
+function Diff1Inline:reattach_files()
+  if not Layout.reattach_files(self) then
+    return false
+  end
+
+  if self._cached_old_lines then
+    self:_render_inline(true)
+  end
+  return true
+end
+
+---@return Future
+function Diff1Inline:refresh_inline()
+  -- The old side has no window. Its index contents may have changed even
+  -- though the displayed working-tree buffer is still the same.
+  if self.a_file then
+    self.a_file:validate_stage_buffer()
+  end
+  self._render_generation = self._render_generation + 1
+  self._cached_old_lines = nil
+  return self:_render_inline(true)
+end
+
 ---Fetch the raw lines of the old-side file for diff computation.
 ---@param self Diff1Inline
 ---@param callback fun(lines: string[])
@@ -589,7 +613,8 @@ end
 ---Apply inline-view winopts on the displayed window and render the unified
 ---diff as extmarks on the new-side buffer.
 ---@param self Diff1Inline
-Diff1Inline._render_inline = async.void(function(self)
+---@param resuming? boolean Keep the displayed window's fold settings on tab return.
+Diff1Inline._render_inline = async.void(function(self, resuming)
   if not (self.b and self.b:is_valid() and self.b.file and self.b.file:is_valid()) then
     return
   end
@@ -622,11 +647,25 @@ Diff1Inline._render_inline = async.void(function(self)
     then
       return
     end
+    if
+      resuming
+      and (not self.b:is_file_open() or api.nvim_win_get_tabpage(self.b.id) ~= api.nvim_get_current_tabpage())
+    then
+      return
+    end
     self._cached_old_lines = old_lines
   end
 
   local new_lines = self.b.file.nulled and {} or api.nvim_buf_get_lines(bufnr, 0, -1, false)
   inline_diff.render(bufnr, old_lines, new_lines, render_opts(self.b.id))
+  if resuming then
+    inline_diff.attach_to_window(bufnr, self.b.id)
+    local opts = vim.wo[self.b.id]
+    if opts.foldmethod == "expr" and opts.foldexpr == INLINE_FOLDEXPR then
+      self:_update_folds()
+    end
+    return
+  end
   self:_install_window_hooks()
 end)
 

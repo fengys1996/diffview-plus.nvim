@@ -199,16 +199,7 @@ Window.open_file = async.void(function(self, is_cancelled)
 
   self.emitter:emit("pre_open")
 
-  -- Disable context plugins BEFORE the buffer enters the window.
-  -- This must happen before BufWinEnter fires, when context plugins decide to show.
-  -- Save original state for restoration later (only for LOCAL files that we'll restore).
-  if not self.file._context_state_saved then
-    self.file._orig_ts_context_disable = vim.b[self.file.bufnr].ts_context_disable
-    self.file._orig_context_enabled = vim.b[self.file.bufnr].context_enabled
-    self.file._context_state_saved = true
-  end
-  vim.b[self.file.bufnr].ts_context_disable = true -- nvim-treesitter-context
-  vim.b[self.file.bufnr].context_enabled = false -- context.vim
+  self:disable_context_plugins()
 
   local conf = config.get_config()
   local set_buf_ok, set_buf_err, recovered = utils.set_win_buf(self.id, self.file.bufnr)
@@ -261,22 +252,7 @@ Window.open_file = async.void(function(self, is_cancelled)
   -- `utils.set_win_buf`, which bypasses this guard.
   vim.wo[self.id].winfixbuf = conf.view.winfixbuf
 
-  local view = lib.get_current_view()
-  local disable_diagnostics = false
-
-  if self.file.kind == "conflicting" then
-    disable_diagnostics = conf.view.merge_tool.disable_diagnostics
-  elseif view and FileHistoryView.__get():ancestorof(view) then
-    disable_diagnostics = conf.view.file_history.disable_diagnostics
-  else
-    disable_diagnostics = conf.view.default.disable_diagnostics
-  end
-
-  self.file:attach_buffer(false, {
-    keymaps = config.get_layout_keymaps(self.parent),
-    disable_diagnostics = disable_diagnostics,
-    saved_keymaps = {},
-  })
+  self:attach_file()
 
   if self:show_winbar_info() then
     vim.wo[self.id].winbar = self.file.winbar
@@ -284,11 +260,15 @@ Window.open_file = async.void(function(self, is_cancelled)
 
   self.emitter:emit("post_open")
 
+  self:emit_buf_win_enter()
+  ---@diagnostic enable: invisible
+end)
+
+function Window:emit_buf_win_enter()
   api.nvim_win_call(self.id, function()
     DiffviewGlobal.emitter:emit("diff_buf_win_enter", self.file.bufnr, self.id, self:diff_buf_ctx())
   end)
-  ---@diagnostic enable: invisible
-end)
+end
 
 ---@return boolean
 function Window:show_winbar_info()
@@ -345,6 +325,39 @@ function Window:open_null()
     self.emitter:emit("pre_open")
     File.load_null_buffer(self.id)
   end
+end
+
+function Window:disable_context_plugins()
+  -- Disable context plugins BEFORE the buffer enters the window.
+  -- This must happen before BufWinEnter fires, when context plugins decide to show.
+  -- Save original state for restoration later (only for LOCAL files that we'll restore).
+  if not self.file._context_state_saved then
+    self.file._orig_ts_context_disable = vim.b[self.file.bufnr].ts_context_disable
+    self.file._orig_context_enabled = vim.b[self.file.bufnr].context_enabled
+    self.file._context_state_saved = true
+  end
+  vim.b[self.file.bufnr].ts_context_disable = true -- nvim-treesitter-context
+  vim.b[self.file.bufnr].context_enabled = false -- context.vim
+end
+
+function Window:attach_file()
+  local conf = config.get_config()
+  local view = lib.get_current_view()
+  local disable_diagnostics = false
+
+  if self.file.kind == "conflicting" then
+    disable_diagnostics = conf.view.merge_tool.disable_diagnostics
+  elseif view and FileHistoryView.__get():ancestorof(view) then
+    disable_diagnostics = conf.view.file_history.disable_diagnostics
+  else
+    disable_diagnostics = conf.view.default.disable_diagnostics
+  end
+
+  self.file:attach_buffer(false, {
+    keymaps = config.get_layout_keymaps(self.parent),
+    disable_diagnostics = disable_diagnostics,
+    saved_keymaps = {},
+  })
 end
 
 function Window:detach_file()

@@ -1,3 +1,4 @@
+local async = require("diffview.async")
 local config = require("diffview.config")
 local test_utils = require("diffview.tests.helpers")
 local EventEmitter = require("diffview.events").EventEmitter
@@ -41,6 +42,551 @@ describe("diffview.scene.views.diff.DiffView", function()
   end)
 
   describe("update_files", function()
+    it("keeps individual folds when returning to the diff tab", test_utils.async_test(function()
+      local repo = test_utils.init_repo()
+      local other_tab = vim.api.nvim_get_current_tabpage()
+      local view
+      local ok, err = pcall(function()
+        config.get_config().watch_index = false
+        local lines = test_utils.body("line", 120)
+        test_utils.write(repo, "a.txt", lines)
+        test_utils.commit(repo, "base")
+        lines[60] = "changed"
+        test_utils.write(repo, "a.txt", lines)
+
+        require("diffview").open({ "-C" .. repo })
+        view = require("diffview.lib").get_current_view()
+        assert.is_true(vim.wait(3000, function()
+          local opening = view:set_file_in_flight()
+          return view.initialized and view.cur_entry and (not opening or opening:is_done())
+        end))
+        local win = view.cur_layout.b.id
+        local next_file_map
+        vim.api.nvim_win_call(win, function()
+          next_file_map = vim.fn.maparg("<Tab>", "n", false, true)
+          eq(1, next_file_map.buffer)
+          vim.cmd("diffupdate")
+          vim.cmd("normal! zMggzo")
+          eq(-1, vim.fn.foldclosed(1))
+          assert.is_true(vim.fn.foldclosed(120) > 0)
+        end)
+
+        vim.api.nvim_set_current_tabpage(other_tab)
+        test_utils.write(repo, "b.txt", { "new staged file" })
+        run({ "git", "add", "b.txt" }, repo)
+        local generation = view._refresh_generation
+        vim.api.nvim_set_current_tabpage(view.tabpage)
+        vim.api.nvim_exec_autocmds("FocusGained", {})
+        vim.wait(200)
+        eq(generation, view._refresh_generation)
+        eq(0, #view.files.staged)
+        view.panel:focus()
+        vim.api.nvim_feedkeys("r", "mx", false)
+        assert.is_true(vim.wait(3000, function()
+          local opening = view:set_file_in_flight()
+          return #view.files.staged == 1 and (not opening or opening:is_done())
+        end))
+        eq("b.txt", view.files.staged[1].path)
+        vim.api.nvim_win_call(win, function()
+          eq(next_file_map.callback, vim.fn.maparg("<Tab>", "n", false, true).callback)
+          eq(-1, vim.fn.foldclosed(1))
+          assert.is_true(vim.fn.foldclosed(120) > 0)
+        end)
+      end)
+      close_view(view)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end))
+
+    it("updates inline hunks when the hidden index side changed in another tab", test_utils.async_test(function()
+      local repo = test_utils.init_repo()
+      local other_tab = vim.api.nvim_get_current_tabpage()
+      local view
+      local ok, err = pcall(function()
+        config.get_config().watch_index = false
+        config.get_config().view.inline.fold_unchanged = true
+        local lines = test_utils.body("line", 120)
+        test_utils.write(repo, "a.txt", lines)
+        test_utils.commit(repo, "base")
+        lines[60] = "changed"
+        test_utils.write(repo, "a.txt", lines)
+        require("diffview").open({ "-C" .. repo })
+        view = require("diffview.lib").get_current_view()
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_entry and view.cur_entry.opened
+        end))
+
+        -- Converting from a split leaves a loaded index buffer on the hidden side.
+        require("diffview.actions").set_layout("diff1_inline")()
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_layout.name == "diff1_inline"
+        end))
+        local win = view.cur_layout.b
+        local function hunks()
+          return require("diffview.scene.inline_diff").get_hunks(win.file.bufnr)
+        end
+        eq({ { 60, 1, 60, 1 } }, hunks())
+        vim.api.nvim_win_call(win.id, function()
+          vim.cmd("normal! zMggzo")
+        end)
+        vim.api.nvim_set_current_tabpage(other_tab)
+        local staged = test_utils.body("line", 120)
+        staged[80] = "index only"
+        test_utils.write(repo, "a.txt", staged)
+        run({ "git", "add", "a.txt" }, repo)
+        test_utils.write(repo, "a.txt", lines)
+        vim.api.nvim_set_current_tabpage(view.tabpage)
+        eq(1, #hunks())
+        require("diffview").emit("refresh_files")
+        assert.is_true(vim.wait(3000, function()
+          return #view.files.staged == 1 and #(hunks() or {}) == 2
+        end))
+        eq({ { 60, 1, 60, 1 }, { 80, 1, 80, 1 } }, hunks())
+        vim.api.nvim_win_call(win.id, function()
+          eq(-1, vim.fn.foldclosed(1))
+          assert.is_true(vim.fn.foldclosed(120) > 0)
+        end)
+      end)
+      close_view(view)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end))
+
+    it("refreshes each filtered view against its own last index snapshot", function()
+      local repo = test_utils.init_repo()
+      local a, b
+      local function open(path)
+        require("diffview").open({ "-C" .. repo, "--", repo .. "/" .. path })
+        local view = require("diffview.lib").get_current_view()
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_entry and view.cur_entry.opened
+        end))
+        return view
+      end
+      local ok, err = pcall(function()
+        for _, path in ipairs({ "a.txt", "b.txt" }) do
+          test_utils.write(repo, path, { "base" })
+        end
+        test_utils.commit(repo, "base")
+        for _, path in ipairs({ "a.txt", "b.txt" }) do
+          test_utils.write(repo, path, { "working" })
+        end
+        a = open("a.txt")
+        b = open("b.txt")
+
+        run({ "git", "add", "a.txt" }, repo)
+        test_utils.write(repo, "a.txt", { "another edit" })
+        b.emitter:emit("stage_all")
+        assert.is_true(vim.wait(3000, function()
+          return b.cur_entry and b.cur_entry.kind == "staged" and b.cur_entry.opened
+        end))
+        eq(true, a.update_needed)
+        vim.api.nvim_set_current_tabpage(a.tabpage)
+        assert.is_true(vim.wait(3000, function()
+          return not a.update_needed
+        end))
+        local buf = a.cur_layout.a.file.bufnr
+        eq({ "working" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      end)
+      close_view(b)
+      close_view(a)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end)
+
+    it("finishes an interrupted file open on tab return", test_utils.async_test(function()
+      local repo = test_utils.init_repo()
+      local other_tab = vim.api.nvim_get_current_tabpage()
+      local view
+      local ok, err = pcall(function()
+        config.get_config().watch_index = false
+        for _, path in ipairs({ "a.txt", "b.txt" }) do
+          test_utils.write(repo, path, { "base" })
+        end
+        test_utils.commit(repo, "base")
+        for _, path in ipairs({ "a.txt", "b.txt" }) do
+          test_utils.write(repo, path, { "changed" })
+        end
+        require("diffview").open({ "-C" .. repo })
+        view = require("diffview.lib").get_current_view()
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_entry and view.cur_entry.opened
+        end))
+
+        local next_file = view.files.working[2]
+        local use_entry = view.use_entry
+        view.use_entry = async.void(function(self, ...)
+          async.await(use_entry(self, ...))
+          self.use_entry = use_entry
+          vim.api.nvim_set_current_tabpage(other_tab)
+        end)
+        async.await(view:set_file(next_file))
+        eq(other_tab, vim.api.nvim_get_current_tabpage())
+        eq(false, next_file.opened)
+        vim.api.nvim_set_current_tabpage(view.tabpage)
+        assert.is_true(vim.wait(3000, function()
+          return next_file.opened
+        end))
+        eq(next_file, view.cur_entry)
+      end)
+      close_view(view)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end))
+
+    it("updates the displayed index without swapping buffers", test_utils.async_test(function()
+      local repo = test_utils.init_repo()
+      local view
+      local ok, err = pcall(function()
+        config.get_config().watch_index = false
+        local lines = test_utils.body("line", 100)
+        test_utils.write(repo, "a.txt", lines)
+        test_utils.commit(repo, "base")
+        lines[90] = "unstaged"
+        test_utils.write(repo, "a.txt", lines)
+
+        view = assert(require("diffview.lib").diffview_open({ "-C" .. repo }))
+        view:open()
+        assert.is_true(vim.wait(3000, function()
+          return view.initialized and view.cur_entry and not view:set_file_in_flight()
+        end))
+        local left, right = view.cur_layout.a, view.cur_layout.b
+        local buf = left.file.bufnr
+        local left_buf_leaves = 0
+        vim.api.nvim_create_autocmd("BufWinLeave", {
+          buffer = buf,
+          callback = function()
+            left_buf_leaves = left_buf_leaves + 1
+          end,
+        })
+
+        for _, key in ipairs({ "zr", "zm" }) do
+          vim.api.nvim_win_call(right.id, function()
+            vim.cmd("normal! " .. key)
+          end)
+          -- Update the index but keep a working-tree hunk for the same file.
+          local staged = test_utils.body("line", 100)
+          staged[20] = key
+          test_utils.write(repo, "a.txt", staged)
+          run({ "git", "add", "a.txt" }, repo)
+          staged[90] = "unstaged"
+          test_utils.write(repo, "a.txt", staged)
+          local done = false
+          view:update_files(function()
+            done = true
+          end)
+          assert.is_true(vim.wait(3000, function()
+            return done and not view:set_file_in_flight()
+          end))
+          eq(key, vim.api.nvim_buf_get_lines(buf, 19, 20, false)[1])
+          eq(buf, vim.api.nvim_win_get_buf(left.id))
+          eq(0, left_buf_leaves)
+          eq(false, vim.bo[buf].modified)
+          eq(key == "zr" and 1 or 0, vim.wo[left.id].foldlevel)
+        end
+      end)
+      close_view(view)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end))
+
+    for _, paths in ipairs({ { "a.txt" }, { "a.txt", "b.txt" } }) do
+      it(
+        "switches directly after staging the last hunk with " .. #paths .. " working entries",
+        test_utils.async_test(function()
+          config.get_config().watch_index = false
+          local repo = test_utils.init_repo()
+          local view, autocmd
+          local ok, err = pcall(function()
+            for _, path in ipairs(paths) do
+              test_utils.write(repo, path, { "base " .. path })
+            end
+            test_utils.commit(repo, "base")
+            for _, path in ipairs(paths) do
+              test_utils.write(repo, path, { "edited " .. path })
+            end
+
+            view = assert(require("diffview.lib").diffview_open({ "-C" .. repo }))
+            view:open()
+            assert.is_true(vim.wait(3000, function()
+              return view.initialized and view.cur_entry and not view:set_file_in_flight()
+            end))
+            eq("a.txt", view.cur_entry.path)
+            local left, right = view.cur_layout.a.id, view.cur_layout.b.id
+            local outgoing = vim.api.nvim_win_get_buf(left)
+            vim.api.nvim_create_autocmd("BufFilePost", {
+              buffer = outgoing,
+              callback = function()
+                error("external rename hook must not interrupt the index handoff")
+              end,
+            })
+            local blanks = 0
+            autocmd = vim.api.nvim_create_autocmd("BufWinEnter", {
+              pattern = "diffview://null",
+              callback = function()
+                local win = vim.api.nvim_get_current_win()
+                if win == left or win == right then
+                  blanks = blanks + 1
+                end
+              end,
+            })
+            run({ "git", "add", "a.txt" }, repo)
+            view:update_files()
+            assert.is_true(vim.wait(3000, function()
+              return #view.files.working == #paths - 1 and not view:set_file_in_flight()
+            end))
+            local next_path = paths[2] or "a.txt"
+            eq(next_path, view.cur_entry.path)
+            eq(paths[2] and "working" or "staged", view.cur_entry.kind)
+            local a = vim.api.nvim_win_get_buf(left)
+            local b = vim.api.nvim_win_get_buf(right)
+            eq({ "base " .. next_path }, vim.api.nvim_buf_get_lines(a, 0, -1, false))
+            eq({ "edited " .. next_path }, vim.api.nvim_buf_get_lines(b, 0, -1, false))
+            eq(false, vim.api.nvim_buf_is_valid(outgoing))
+            eq(0, blanks)
+          end)
+          if autocmd then
+            vim.api.nvim_del_autocmd(autocmd)
+          end
+          close_view(view)
+          cleanup_repo(repo)
+          if not ok then
+            error(err)
+          end
+        end)
+      )
+    end
+
+    describe("refreshing a partially staged file", function()
+      local repo, view
+      before_each(test_utils.async_test(function()
+        config.get_config().watch_index = false
+        repo = make_repo()
+        test_utils.write(repo, "init.txt", { "staged" })
+        run({ "git", "add", "init.txt" }, repo)
+        test_utils.write(repo, "init.txt", { "working" })
+        view = assert(require("diffview.lib").diffview_open({ "-C" .. repo }))
+        view:open()
+        assert.is_true(vim.wait(3000, function()
+          return view.initialized and view.cur_entry and not view:set_file_in_flight()
+        end))
+      end))
+      after_each(test_utils.async_test(function()
+        close_view(view)
+        cleanup_repo(repo)
+      end))
+
+      it("preserves an edited index pane when external staging removes the working entry", function()
+        local buf = view.cur_layout.a.file.bufnr
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "my edit" })
+        run({ "git", "add", "init.txt" }, repo)
+        local done = false
+        view:update_files(function()
+          done = true
+        end)
+        assert.is_true(vim.wait(3000, function() return done end))
+        eq(true, vim.api.nvim_buf_is_valid(buf))
+        eq(true, vim.bo[buf].modified)
+        eq({ "my edit" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+        eq("working", view.cur_entry.kind)
+        view:update_files({ force = true })
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_entry and view.cur_entry.kind == "staged" and view.cur_entry.opened
+        end))
+      end)
+
+      it("rejects a stale stage write and preserves the user's buffer", function()
+        local win = view.cur_layout.a
+        vim.api.nvim_buf_set_lines(win.file.bufnr, 0, -1, false, { "my stage edit" })
+        test_utils.write(repo, "init.txt", { "externally staged" })
+        run({ "git", "add", "init.txt" }, repo)
+        test_utils.write(repo, "init.txt", { "working" })
+
+        local ok, err = pcall(vim.api.nvim_win_call, win.id, function()
+          vim.cmd("write")
+        end)
+        eq(false, ok)
+        assert.is_truthy(tostring(err):find("The Git index changed", 1, true))
+        eq("externally staged", run({ "git", "show", ":init.txt" }, repo))
+        eq({ "my stage edit" }, vim.api.nvim_buf_get_lines(win.file.bufnr, 0, -1, false))
+        eq(true, vim.bo[win.file.bufnr].modified)
+        view:update_files({ force = true })
+        assert.is_true(vim.wait(3000, function()
+          return win:is_file_open()
+            and vim.api.nvim_buf_get_lines(win.file.bufnr, 0, 1, false)[1] == "externally staged"
+        end))
+      end)
+
+      it("checks the displayed blob again inside the Git index write", function()
+        local win = view.cur_layout.a
+        vim.api.nvim_buf_set_lines(win.file.bufnr, 0, -1, false, { "my edit" })
+        local exec = view.adapter.exec_sync
+        view.adapter.exec_sync = function(self, args, ...)
+          if args[1] == "apply" then
+            test_utils.write(repo, "init.txt", { "concurrent change" })
+            run({ "git", "add", "init.txt" }, repo)
+          end
+          return exec(self, args, ...)
+        end
+        local ok = pcall(vim.api.nvim_win_call, win.id, function()
+          vim.cmd("write")
+        end)
+        eq(false, ok)
+        eq("concurrent change", run({ "git", "show", ":init.txt" }, repo))
+        eq(true, vim.bo[win.file.bufnr].modified)
+        eq({ "my edit" }, vim.api.nvim_buf_get_lines(win.file.bufnr, 0, -1, false))
+      end)
+
+      it("refreshes and writes a shared index buffer with the indexed line endings", function()
+        local second
+        local ok, err = pcall(function()
+          local buf = view.cur_layout.a.file.bufnr
+          run({ "git", "config", "core.autocrlf", "false" }, repo)
+          vim.fn.writefile({ "first\r", "second" }, repo .. "/init.txt", "b")
+          run({ "git", "add", "init.txt" }, repo)
+          test_utils.write(repo, "init.txt", { "working" })
+
+          require("diffview").open({ "-C" .. repo, "--", repo .. "/init.txt" })
+          second = require("diffview.lib").get_current_view()
+          assert.is_true(vim.wait(3000, function()
+            return second.cur_entry and second.cur_entry.opened
+          end))
+          assert.are_not.equal(view, second)
+          local win = second.cur_layout.a
+          eq(buf, win.file.bufnr)
+          eq({ "first", "second" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+          eq("dos", vim.bo[buf].fileformat)
+          eq(false, vim.bo[buf].endofline)
+          vim.api.nvim_win_call(win.id, function()
+            vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "edited" })
+            vim.cmd("write")
+          end)
+          local blob = vim.system({ "git", "show", ":init.txt" }, { cwd = repo }):wait()
+          eq(0, blob.code)
+          eq("edited\r\nsecond", blob.stdout)
+          assert.is_true(vim.wait(3000, function() return not second.update_needed end))
+        end)
+        close_view(second)
+        if not ok then
+          error(err)
+        end
+        assert.is_true(vim.wait(3000, function() return not view.update_needed end))
+      end)
+
+      it("clears the diff when the only successor is hidden", function()
+        view.panel:select_file(view.files.staged[1])
+        view.emitter:emit("toggle_hide_selected")
+        eq(1, #view.panel:ordered_file_list())
+        run({ "git", "add", "init.txt" }, repo)
+        view:update_files()
+        assert.is_true(vim.wait(3000, function()
+          return view.nulled and #view.panel:ordered_file_list() == 0
+        end))
+        eq(nil, view.cur_entry)
+        eq(true, view.cur_layout.a:is_nulled())
+        eq(true, view.cur_layout.b:is_nulled())
+
+        view.emitter:emit("toggle_hide_selected")
+        assert.is_true(vim.wait(3000, function()
+          return view.cur_entry and not view:set_file_in_flight()
+        end))
+        eq("staged", view.cur_entry.kind)
+      end)
+
+      it("discards an older file list when two index refreshes overlap", function()
+        local resume_read
+        local read = view.adapter.refresh_index_buffer
+        view.adapter.refresh_index_buffer = async.wrap(function(_, _, callback)
+          resume_read = callback
+        end)
+        test_utils.write(repo, "init.txt", { "intermediate" })
+        run({ "git", "add", "init.txt" }, repo)
+        test_utils.write(repo, "init.txt", { "final" })
+        local cancelled
+        view:update_files(function(err)
+          cancelled = err ~= nil
+        end)
+        assert.is_true(vim.wait(3000, function()
+          return resume_read ~= nil
+        end))
+        view.adapter.refresh_index_buffer = read
+        run({ "git", "add", "init.txt" }, repo)
+        local done = false
+        view:update_files(function()
+          done = true
+        end)
+        assert.is_true(vim.wait(3000, function()
+          return done and not view:set_file_in_flight()
+        end))
+        resume_read()
+        assert.is_true(vim.wait(3000, function()
+          return cancelled ~= nil
+        end))
+        eq(true, cancelled)
+        eq(0, #view.files.working)
+        eq("staged", view.cur_entry.kind)
+      end)
+    end)
+
+    it("keeps the fold level when a refresh reopens the same file", test_utils.async_test(function()
+      local repo = test_utils.init_repo()
+      local view
+      local ok, err = pcall(function()
+        config.get_config().watch_index = false
+        local lines = test_utils.body("line", 100)
+        for _, path in ipairs({ "a.txt", "b.txt" }) do
+          test_utils.write(repo, path, lines)
+        end
+        test_utils.commit(repo, "base")
+        lines[50] = "changed"
+        for _, path in ipairs({ "a.txt", "b.txt" }) do
+          test_utils.write(repo, path, lines)
+        end
+
+        view = assert(require("diffview.lib").diffview_open({ "-C" .. repo }))
+        view:open()
+        assert.is_true(vim.wait(3000, function()
+          return view.initialized and view.cur_entry and not view:set_file_in_flight()
+        end))
+
+        -- Exercise both levels against a configured default distinct from either.
+        config.get_config().view.foldlevel = 2
+        for _, key in ipairs({ "zr", "zm" }) do
+          vim.api.nvim_win_call(view.cur_layout:get_main_win().id, function()
+            vim.cmd("normal! " .. key)
+          end)
+          local entry = view.cur_entry
+          view:update_files({ force = true })
+          assert.is_true(vim.wait(3000, function()
+            return view.cur_entry ~= entry and not view:set_file_in_flight()
+          end))
+          for _, win in ipairs(view.cur_layout.windows) do
+            eq(key == "zr" and 1 or 0, vim.wo[win.id].foldlevel)
+          end
+        end
+
+        require("diffview.async").await(view:set_file(view.files.working[2]))
+        for _, win in ipairs(view.cur_layout.windows) do
+          eq(2, vim.wo[win.id].foldlevel)
+        end
+      end)
+      close_view(view)
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end))
+
     -- Regression: cached/staged views (right = STAGE) used to skip the
     -- HEAD-tracking refresh, so committing while such a view stayed open
     -- left `self.left` pinned to the stale HEAD and the file diff was
@@ -465,7 +1011,7 @@ describe("diffview.scene.views.diff.DiffView", function()
         entries[#entries + 1] = {
           path = layout_files.path,
           layout = {
-            files = function()
+            owned_files = function()
               return layout_files.files
             end,
           },

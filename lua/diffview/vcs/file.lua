@@ -28,7 +28,6 @@ local M = {}
 ---@field kind vcs.FileKind
 ---@field nulled boolean
 ---@field rev Rev
----@field blob_hash string?
 ---@field commit Commit?
 ---@field symbol string?
 ---@field get_data git.FileDataProducer?
@@ -87,6 +86,12 @@ function File._lines_look_binary(lines)
     end
   end
   return false
+end
+
+---Remember whether this buffer had highlighting before the size limit stopped it.
+function File.stop_large_buffer_highlighting(buf)
+  vim.b[buf].diffview_resume_ts = vim.treesitter.highlighter.active[buf] ~= nil
+  pcall(vim.treesitter.stop, buf)
 end
 
 ---@static
@@ -613,6 +618,13 @@ File.create_buffer = async.wrap(function(self, callback)
       -- whose load is still in flight; since we don't yet coordinate
       -- across File instances, refuse to return a half-built buffer.
       if vim.b[self.bufnr].diffview_loaded then
+        if vim.b[self.bufnr].diffview_blob_hash and self.adapter.refresh_index_buffer then
+          await(self.adapter:refresh_index_buffer(self))
+          if self.binary and not self.bufnr then
+            self.bufnr = File._get_null_buffer()
+            self:post_buf_created()
+          end
+        end
         return
       end
       self.bufnr = nil
@@ -632,7 +644,14 @@ File.create_buffer = async.wrap(function(self, callback)
       error(File.CANCELLED)
     end
 
-    local data_err, lines = await(self:produce_data())
+    local editable_stage = self.rev.type == RevType.STAGE and self.rev.stage == 0 and not self.lfs_smudge
+    local hash = editable_stage and self.adapter:file_blob_hash(self.path) or nil
+    local data_err, lines, fileformat, eol
+    if hash and self.adapter.read_blob and not self.get_data then
+      data_err, lines, fileformat, eol = await(self.adapter:read_blob(hash))
+    else
+      data_err, lines = await(self:produce_data())
+    end
     if data_err then
       error(table.concat(data_err, "\n"))
     end
@@ -682,8 +701,8 @@ File.create_buffer = async.wrap(function(self, callback)
     -- LFS clean filter. Writing a smudged buffer would stage the full
     -- payload as a regular blob instead of a pointer. Until that write
     -- path is supported, suppress the modifiable/acwrite setup.
-    if self.rev.type == RevType.STAGE and self.rev.stage == 0 and not self.lfs_smudge then
-      self.blob_hash = self.adapter:file_blob_hash(self.path)
+    if editable_stage then
+      vim.b[self.bufnr].diffview_blob_hash = hash
       bufopts.modifiable = true
       bufopts.buftype = "acwrite"
       bufopts.undolevels = nil
@@ -692,8 +711,8 @@ File.create_buffer = async.wrap(function(self, callback)
       api.nvim_create_autocmd("BufWriteCmd", {
         buffer = self.bufnr,
         nested = true,
-        callback = function()
-          self.adapter:stage_index_file(self)
+        callback = function(ev)
+          self.adapter:stage_index_file(self, ev.buf)
         end,
       })
     end
@@ -752,12 +771,15 @@ File.create_buffer = async.wrap(function(self, callback)
     end)
 
     if disable_ts then
-      pcall(vim.treesitter.stop, self.bufnr)
+      File.stop_large_buffer_highlighting(self.bufnr)
     end
 
-    -- Match the index buffer's fileformat to the working tree file so that
-    -- saving the buffer does not inadvertently convert line endings.
-    if self.rev.type == RevType.STAGE and self.rev.stage == 0 then
+    if fileformat then
+      vim.bo[self.bufnr].fileformat = fileformat
+      vim.bo[self.bufnr].endofline = eol
+      vim.bo[self.bufnr].fixendofline = false
+    elseif editable_stage then
+      -- Custom data providers can supply lines without blob metadata.
       local abs_path = self.absolute_path or pl:absolute(self.path, self.adapter.ctx.toplevel)
       if vim.fn.filereadable(abs_path) == 1 then
         local first_line = vim.fn.readfile(abs_path, "B", 1)
@@ -815,7 +837,10 @@ function File:is_valid()
   -- `loaded` is set only after `produce_data` populates the buffer, so a
   -- mid-load placeholder (bufnr created, content pending) does not read
   -- as valid.
-  return self.bufnr ~= nil and api.nvim_buf_is_valid(self.bufnr) and self.loaded
+  return self.bufnr ~= nil
+    and api.nvim_buf_is_valid(self.bufnr)
+    and self.loaded
+    and not vim.b[self.bufnr].diffview_retired
 end
 
 ---@param t1 table
@@ -1041,6 +1066,79 @@ function File:detach_buffer()
   end
 end
 
+---Keep the outgoing index visible while the next entry loads. Release its
+---name so the incoming stage side gets a fresh buffer and BufWriteCmd owner.
+---@param winid integer
+function File:retire_index_buffer(winid)
+  local buf = self.bufnr
+  if
+    not buf
+    or self.rev.type ~= RevType.STAGE
+    or self.rev.stage ~= 0
+    or not self:is_valid()
+    or buf == File.NULL_FILE.bufnr
+    or vim.bo[buf].modified
+    or api.nvim_win_get_buf(winid) ~= buf
+    or #vim.fn.win_findbuf(buf) ~= 1
+    or lib.is_buf_in_use(buf, { self })
+  then
+    return
+  end
+
+  local name = api.nvim_buf_get_name(buf)
+  -- This internal scratch-buffer rename should not trigger user rename hooks.
+  local renamed = pcall(api.nvim_win_call, winid, function()
+    vim.cmd("silent noautocmd keepalt 0file")
+  end)
+  if not renamed then
+    return
+  end
+
+  -- :file leaves an unloaded alternate buffer holding the old name.
+  local alt = utils.find_named_buffer(name)
+  if alt and not api.nvim_buf_is_loaded(alt) then
+    vim.cmd.bwipeout({ args = { tostring(alt) }, mods = { noautocmd = true, silent = true } })
+  end
+  self:detach_buffer()
+  vim.b[buf].diffview_retired = true
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].buftype = "nowrite"
+  vim.bo[buf].modifiable = false
+  self.bufnr = nil
+  self.loaded = false
+end
+
+---Discard a stale cached index buffer while preserving unsaved stage-0 edits.
+function File:validate_stage_buffer()
+  if self.rev.type ~= RevType.STAGE or not self:is_valid() then
+    return
+  end
+  if self.rev.stage > 0 then
+    self:dispose_buffer()
+    return
+  end
+
+  local displayed_hash = vim.b[self.bufnr].diffview_blob_hash
+  if displayed_hash then
+    local hash = self.adapter:file_blob_hash(self.path)
+    if not self:is_valid() or hash == displayed_hash then
+      return
+    end
+    if vim.bo[self.bufnr].modified then
+      utils.warn((
+        "A file was changed in the index since you started editing it!"
+        .. " Be careful not to lose any staged changes when writing to this buffer: %s"
+      ):format(api.nvim_buf_get_name(self.bufnr)))
+      return
+    end
+  end
+
+  if not vim.bo[self.bufnr].modified then
+    self.binary = nil
+    self:dispose_buffer()
+  end
+end
+
 function File:dispose_buffer()
   if self.bufnr and api.nvim_buf_is_loaded(self.bufnr) then
     self:detach_buffer()
@@ -1058,6 +1156,10 @@ end
 function File.safe_delete_buf(bufnr)
   if not bufnr or bufnr == File.NULL_FILE.bufnr or not api.nvim_buf_is_loaded(bufnr) then
     return
+  end
+
+  if vim.b[bufnr].diffview_retired then
+    return -- Wiped on hide, after its replacement is displayed.
   end
 
   for _, winid in ipairs(utils.win_find_buf(bufnr, 0)) do

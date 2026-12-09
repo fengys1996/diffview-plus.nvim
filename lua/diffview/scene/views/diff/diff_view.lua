@@ -3,11 +3,11 @@ local lazy = require("diffview.lazy")
 local oop = require("diffview.oop")
 
 local CommitLogPanel = lazy.access("diffview.ui.panels.commit_log_panel", "CommitLogPanel") ---@type CommitLogPanel|LazyModule
+local Diff1Inline = lazy.access("diffview.scene.layouts.diff_1_inline", "Diff1Inline") ---@type Diff1Inline|LazyModule
 local Diff = lazy.access("diffview.diff", "Diff") ---@type Diff|LazyModule
 local EditToken = lazy.access("diffview.diff", "EditToken") ---@type EditToken|LazyModule
 local EventName = lazy.access("diffview.events", "EventName") ---@type EventName|LazyModule
 local FileDict = lazy.access("diffview.vcs.file_dict", "FileDict") ---@type FileDict|LazyModule
-local FileEntry = lazy.access("diffview.scene.file_entry", "FileEntry") ---@type FileEntry|LazyModule
 local FilePanel = lazy.access("diffview.scene.views.diff.file_panel", "FilePanel") ---@type FilePanel|LazyModule
 local PerfTimer = lazy.access("diffview.perf", "PerfTimer") ---@type PerfTimer|LazyModule
 local StandardView = lazy.access("diffview.scene.views.standard.standard_view", "StandardView") ---@type StandardView|LazyModule
@@ -50,6 +50,9 @@ local same_rev = lazy.access(rev_lib, "same_rev") --[[@as fun(a: Rev?, b: Rev?):
 ---@field files FileDict
 ---@field file_idx integer
 ---@field merge_ctx? vcs.MergeContext
+---@field _force_refresh? boolean
+---@field _index_mtime? table
+---@field _refresh_generation integer
 ---@field initialized boolean
 ---@field valid boolean
 ---@field update_needed? boolean # Set by external listeners to force a refresh on next redraw.
@@ -66,6 +69,7 @@ function DiffView:init(opt)
   self.left = opt.left
   self.right = opt.right
   self.no_panel = opt.no_panel
+  self._refresh_generation = 0
   self.initialized = false
   self.is_loading = true
   self.options = opt.options or {}
@@ -127,89 +131,10 @@ function DiffView:post_open()
     end
 
     local last_trailer = read_index_trailer()
-    local refreshing = false
-    local change_during_refresh = false
-
-    -- Snapshot the trailer *after* our own refresh completes so any writes
-    -- the refresh triggered (e.g., `git diff --name-status` refreshing stat
-    -- info on a dirty worktree) don't re-fire this watcher on the next
-    -- tick and drive a 1 Hz feedback loop. Without this, an external
-    -- process that modifies a tracked file (a backup/sync/auto-save tool)
-    -- only has to dirty the worktree once: every subsequent diff refresh
-    -- writes the index, which trips the watcher, which schedules another
-    -- refresh, which writes the index again, indefinitely.
-    --
-    -- If a poll observed a *new* trailer while a refresh was in flight,
-    -- `change_during_refresh` is set; in that case we must not absorb the
-    -- post-refresh trailer (it may belong to an external write the UI
-    -- hasn't reflected yet), so we re-schedule another refresh.
-    local on_completion, start_refresh
-
-    start_refresh = function()
-      refreshing = true
-      self:update_files(nil, function(err)
-        -- `update_files_impl` invokes its callback with an `err` table on
-        -- cancellation (view closing / off-tabpage) or git failure, and
-        -- does *not* emit "files_updated" in those paths. Leaving
-        -- `last_trailer` unchanged ensures the next poll tick re-detects
-        -- the change and retries, instead of absorbing a trailer whose
-        -- contents never made it to the UI.
-        if err then
-          refreshing = false
-          change_during_refresh = false
-          return
-        end
-        on_completion()
-      end)
-    end
-
-    on_completion = function()
-      -- `update_files_impl` emits "files_updated" *and* invokes the callback
-      -- on success, so this fires twice per refresh. The `not refreshing`
-      -- guard makes the second call a no-op.
-      if not refreshing then
-        return
-      end
-      refreshing = false
-      if change_during_refresh then
-        change_during_refresh = false
-        -- Defer the follow-up via `vim.schedule` so the second `on_completion`
-        -- call (whichever of the callback or emitter fires last) sees
-        -- `refreshing = false` and hits the no-op guard above, instead of the
-        -- synchronous `start_refresh()` flipping it back to true.
-        vim.schedule(function()
-          if not self.closing:check() and self:is_cur_tabpage() then
-            start_refresh()
-          end
-        end)
-      else
-        last_trailer = read_index_trailer()
-      end
-    end
-
-    -- "files_updated" fires on any successful refresh, not just the ones
-    -- we initiated via `start_refresh`. We need to handle both:
-    --
-    --   * Watcher-initiated refreshes: route through `on_completion` so
-    --     the `change_during_refresh` race is honoured. This also acts as
-    --     belt-and-suspenders for `update_files`'s `debounce_trailing(100,
-    --     ...)`, which silently drops intermediate calls' callbacks when
-    --     several invocations coalesce within the debounce window.
-    --   * Other refresh paths (the initial `self:update_files()` in the
-    --     `vim.schedule` block below, the GitSignsChanged autocmd): these
-    --     can rewrite the index and change the trailer, so we must absorb
-    --     it here. Otherwise `last_trailer` stays stale and the next poll
-    --     tick observes a "new" trailer, scheduling a redundant refresh.
-    --
-    -- The emitter passes a `FileDict`, which we drop via the wrapper;
-    -- error/cancellation paths never emit "files_updated" and are handled
-    -- by the `start_refresh` callback above.
+    -- Git can rewrite the index during a status query. Absorb that write
+    -- after a successful refresh so it doesn't trigger another one.
     self.emitter:on("files_updated", function()
-      if refreshing then
-        on_completion()
-      else
-        last_trailer = read_index_trailer()
-      end
+      last_trailer = read_index_trailer()
     end)
 
     self.watcher:start(
@@ -223,36 +148,34 @@ function DiffView:post_open()
         if new_trailer == last_trailer then
           return
         end
-        if refreshing then
-          -- An external change landed mid-refresh. Don't absorb it on
-          -- completion; `on_completion` will chase it with another
-          -- refresh.
-          change_during_refresh = true
-          return
-        end
+        last_trailer = new_trailer
         if self:is_cur_tabpage() then
-          start_refresh()
+          self:update_files()
         else
-          -- Off-tabpage: `update_files` would no-op anyway, so just absorb
-          -- the new fingerprint to avoid re-firing on the same change until
-          -- the user returns and triggers their own refresh.
-          last_trailer = new_trailer
+          self.update_needed = true
         end
       end)
     )
+  end
 
-    -- Listen for gitsigns repository-changing actions (hunk stage/unstage/reset)
-    -- to refresh the panel immediately instead of waiting for index polling.
-    -- Unlike GitSignsUpdate (which fires on every buffer enter and caused
-    -- spurious refreshes), GitSignsChanged only fires on actual repo changes.
+  if self.adapter:instanceof(GitAdapter.__get()) then
     self._gitsigns_augroup =
       api.nvim_create_augroup("diffview_gitsigns_" .. self.tabpage, { clear = true })
     api.nvim_create_autocmd("User", {
       group = self._gitsigns_augroup,
       pattern = "GitSignsChanged",
-      callback = function()
-        if not self.closing:check() and self:is_cur_tabpage() then
+      callback = function(event)
+        local path = event.data and event.data.file
+        if path and not self:contains_path(path) then
+          return
+        end
+        if self.closing:check() then
+          return
+        end
+        if self:is_cur_tabpage() then
           self:update_files()
+        elseif path then
+          self.update_needed = true
         end
       end,
     })
@@ -281,52 +204,61 @@ end
 ---@param old_entry FileEntry
 ---@diagnostic disable-next-line: unused-local
 function DiffView:file_open_post(e, new_entry, old_entry)
-  if new_entry.layout:is_nulled() then
+  self:update_conflict_count(new_entry)
+end
+
+---@param new_entry FileEntry
+function DiffView:update_conflict_count(new_entry)
+  if new_entry.kind ~= "conflicting" or new_entry.layout:is_nulled() then
     return
   end
-  if new_entry.kind == "conflicting" then
-    local file = new_entry.layout:get_main_win().file
+  local file = new_entry.layout:get_main_win().file
 
-    local count_conflicts = vim.schedule_wrap(function()
-      local conflicts = vcs_utils.parse_conflicts(api.nvim_buf_get_lines(file.bufnr, 0, -1, false))
-
-      new_entry.stats = new_entry.stats or {}
-      new_entry.stats.conflicts = #conflicts
-
-      self.panel:render()
-      self.panel:redraw()
-    end)
-
-    count_conflicts()
-
-    if file.bufnr and not self.attached_bufs[file.bufnr] then
-      self.attached_bufs[file.bufnr] = true
-
-      local work = debounce.throttle_trailing(
-        1000,
-        true,
-        vim.schedule_wrap(function()
-          if not self:is_cur_tabpage() or self.cur_entry ~= new_entry then
-            self.attached_bufs[file.bufnr] = false
-            return
-          end
-
-          count_conflicts()
-        end)
-      )
-
-      api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
-        buffer = file.bufnr,
-        callback = function()
-          if not self.attached_bufs[file.bufnr] then
-            work:close()
-            return true
-          end
-
-          work()
-        end,
-      })
+  local bufnr = file.bufnr
+  local count_conflicts = vim.schedule_wrap(function()
+    if self.closing:check() or self.cur_entry ~= new_entry or file.bufnr ~= bufnr or not file:is_valid() then
+      return
     end
+    local conflicts = vcs_utils.parse_conflicts(api.nvim_buf_get_lines(bufnr, 0, -1, false))
+
+    new_entry.stats = new_entry.stats or {}
+    new_entry.stats.conflicts = #conflicts
+
+    self.panel:render()
+    self.panel:redraw()
+  end)
+
+  count_conflicts()
+
+  if bufnr and not self.attached_bufs[bufnr] then
+    self.attached_bufs[bufnr] = true
+
+    local work = debounce.throttle_trailing(
+      1000,
+      true,
+      vim.schedule_wrap(function()
+        if self.cur_entry ~= new_entry then
+          self.attached_bufs[bufnr] = false
+          return
+        end
+
+        if self:is_cur_tabpage() then
+          count_conflicts()
+        end
+      end)
+    )
+
+    api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+      buffer = bufnr,
+      callback = function()
+        if not self.attached_bufs[bufnr] then
+          work:close()
+          return true
+        end
+
+        work()
+      end,
+    })
   end
 end
 
@@ -373,6 +305,15 @@ function DiffView:_save_selections_now()
   local keys = vim.tbl_keys(self.panel.selected_files)
   table.sort(keys)
   selection_store.save(self._selection_scope_key, keys, self.panel.hide_selected)
+end
+
+---Whether a file or a Diffview buffer belongs to this worktree.
+---@param path string
+function DiffView:contains_path(path)
+  if vim.startswith(path, "diffview://") then
+    return vim.startswith(path, pl:add_trailing(pl:join("diffview://", self.adapter.ctx.dir)))
+  end
+  return pl:is_abs(path) and not pl:is_abs(pl:relative(path, self.adapter.ctx.toplevel))
 end
 
 ---Replace the revision range for this view in-place and refresh the file
@@ -433,23 +374,26 @@ function DiffView:set_revs(new_rev_arg, opts)
   self:update_files()
 end
 
----Collect paths of file entries whose STAGE-rev sub-buffers have unsaved
----edits. `can_close` aborts a guarded close while any exist, so that an
----auto-close never discards edits the user has yet to apply to the index.
+local function has_modified_stage(entry)
+  for _, file in ipairs(entry.layout:owned_files()) do
+    if
+      file.rev.type == RevType.STAGE
+      and file.bufnr
+      and api.nvim_buf_is_loaded(file.bufnr)
+      and vim.bo[file.bufnr].modified
+    then
+      return true
+    end
+  end
+  return false
+end
+
 ---@return string[]
 function DiffView:_modified_stage_paths()
   local paths = {}
-  for _, file in self.files:iter() do
-    for _, f in ipairs(file.layout:files()) do
-      if
-        f.rev.type == RevType.STAGE
-        and f.bufnr
-        and api.nvim_buf_is_loaded(f.bufnr)
-        and vim.bo[f.bufnr].modified
-      then
-        paths[#paths + 1] = file.path
-        break
-      end
+  for _, entry in self.files:iter() do
+    if has_modified_stage(entry) then
+      paths[#paths + 1] = entry.path
     end
   end
   return paths
@@ -605,7 +549,8 @@ end
 ---@param file FileEntry
 ---@param focus? boolean Bring focus to the diff buffers.
 ---@param highlight? boolean|nil true=force highlight, false=suppress, nil=auto (highlight when panel not focused).
-DiffView.set_file = async.void(function(self, file, focus, highlight)
+---@param foldlevel? integer Diff fold level to restore after a same-file refresh.
+DiffView.set_file = async.void(function(self, file, focus, highlight, foldlevel)
   ---@diagnostic disable: invisible
   self:ensure_layout()
 
@@ -623,7 +568,19 @@ DiffView.set_file = async.void(function(self, file, focus, highlight)
 
       await(self:_set_file(file))
 
-      if focus and not self.nulled and not self.closing:check() and self:is_cur_tabpage() then
+      if self.nulled or self.closing:check() or not self:is_cur_tabpage() then
+        return
+      end
+
+      if foldlevel and self.cur_entry == file then
+        for _, win in ipairs(self.cur_layout.windows) do
+          if win:is_file_open() and vim.wo[win.id].foldmethod == "diff" then
+            vim.wo[win.id].foldlevel = foldlevel
+          end
+        end
+      end
+
+      if focus then
         self.cur_layout:get_main_win():focus()
       end
     end
@@ -681,6 +638,27 @@ function DiffView:_should_focus_diff(next_file)
   return view_conf.focus_diff
 end
 
+---Even a matching path may need new buffers when a revision or a missing side changes.
+local function must_rebuild(view, old, new, force)
+  if view.adapter:force_entry_refresh_on_noop(view.left, view.right) then
+    return true
+  end
+  for _, sym in ipairs({ "a", "b", "c", "d" }) do
+    local previous = old.layout:get_file_for(sym)
+    local incoming = new.layout:get_file_for(sym)
+    if force and previous and previous.rev.type == RevType.STAGE then
+      return true
+    end
+    if not same_rev(old.revs and old.revs[sym], new.revs and new.revs[sym]) then
+      return true
+    end
+    if (previous and previous.nulled or false) ~= (incoming and incoming.nulled or false) then
+      return true
+    end
+  end
+  return false
+end
+
 -- Update the file list, including stats and status for all files.
 --
 -- When `opts.force` is true, entries that would otherwise be updated in place
@@ -688,23 +666,21 @@ end
 -- discarding any unsaved edits in those stage buffers. This powers
 -- `actions.refresh_files({ force = true })`. LOCAL working-tree buffers are
 -- unaffected.
-local update_files_impl = debounce.debounce_trailing(
-  100,
-  true,
+local update_files_impl = async.wrap(
   ---@param self DiffView
   ---@param opts { force?: boolean }
   ---@param callback fun(err?: string[])
-  async.wrap(function(self, opts, callback)
-    -- Never update if the view is closing (prevents coroutine failure from race conditions).
-    if self.closing:check() then
-      callback({ "The update was cancelled." })
-      return
+  function(self, opts, callback)
+    self._refresh_generation = self._refresh_generation + 1
+    local generation = self._refresh_generation
+    local function cancelled()
+      return self._refresh_generation ~= generation
+        or self.closing:check()
+        or not self:is_cur_tabpage()
     end
 
     await(async.scheduler())
-
-    -- Never update unless the view is in focus
-    if self.closing:check() or self.tabpage ~= api.nvim_get_current_tabpage() then
+    if cancelled() then
       callback({ "The update was cancelled." })
       return
     end
@@ -744,12 +720,19 @@ local update_files_impl = debounce.debounce_trailing(
     perf:lap("updated rev label")
 
     local index_stat = pl:stat(pl:join(self.adapter.ctx.dir, "index"))
+    local index_changed = index_stat and not vim.deep_equal(self._index_mtime, index_stat.mtime)
 
     ---@type string[]?, FileDict
     local err, new_files = await(self:get_updated_files())
     await(async.scheduler())
 
+    if cancelled() then
+      callback({ "The update was cancelled." })
+      return
+    end
+
     if err then
+      self._force_refresh = nil
       utils.err("Failed to update files in a diff view!", true)
       logger:error("[DiffView] Failed to update files!")
       self.is_loading = false
@@ -760,15 +743,44 @@ local update_files_impl = debounce.debounce_trailing(
       return
     end
 
-    -- Stop the update if the view is closing or no longer in focus.
-    if self.closing:check() or self.tabpage ~= api.nvim_get_current_tabpage() then
-      callback({ "The update was cancelled." })
-      return
+    local retire
+    local current = self.cur_entry
+    if not opts.force and current and self.adapter:instanceof(GitAdapter.__get()) then
+      local function same_path(entry)
+        return entry.path == current.path
+      end
+      if vim.iter(new_files[current.kind]):any(same_path) then
+        if index_changed then
+          for _, win in ipairs(self.cur_layout.windows) do
+            if win:is_file_open() and win.file.rev.type == RevType.STAGE and win.file.rev.stage == 0 then
+              await(self.adapter:refresh_index_buffer(win.file))
+              if cancelled() then
+                callback({ "The update was cancelled." })
+                return
+              end
+            end
+          end
+        end
+      elseif current.kind == "working" and vim.iter(new_files.staged):any(same_path) then
+        for _, candidate in new_files:iter() do
+          if not self.panel.hide_selected or not self.panel:is_selected(candidate) then
+            retire = self.cur_layout.a
+            break
+          end
+        end
+      end
     end
 
     perf:lap("received new file list")
 
     local prev_cur_file = self.panel.cur_file
+    -- Snapshot before validating the index can replace the displayed buffers.
+    local displayed = self.cur_entry
+    local main = displayed and self.cur_layout:get_main_win()
+    local foldlevel
+    if main and main:is_file_open() and vim.wo[main.id].foldmethod == "diff" then
+      foldlevel = vim.wo[main.id].foldlevel
+    end
 
     local files = {
       { cur_files = self.files.conflicting, new_files = new_files.conflicting },
@@ -787,82 +799,51 @@ local update_files_impl = debounce.debounce_trailing(
         return aa.path == bb.path and aa.oldpath == bb.oldpath
       end)
 
-      local script = diff:create_edit_script()
-      local ai = 1
-      local bi = 1
+      v.script = diff:create_edit_script()
+      v.rebuild = {}
+      local ai, bi = 1, 1
+      for _, op in ipairs(v.script) do
+        local old, new = v.cur_files[ai], v.new_files[bi]
+        if op == EditToken.NOOP and old and new then
+          v.rebuild[old] = must_rebuild(self, old, new, opts.force)
+        end
+        if
+          not opts.force
+          and old
+          and op ~= EditToken.INSERT
+          and (op ~= EditToken.NOOP or v.rebuild[old])
+          and has_modified_stage(old)
+        then
+          local message = "Refresh would discard unsaved index edits in " .. old.path
+          utils.warn(message .. ". Save your edits or use :DiffviewRefresh! to discard them.")
+          callback({ message })
+          return
+        end
+        if op ~= EditToken.INSERT then
+          ai = ai + 1
+        end
+        if op ~= EditToken.DELETE then
+          bi = bi + 1
+        end
+      end
+    end
 
-      for _, opr in ipairs(script) do
+    if retire and retire:is_file_open() then
+      retire.file:retire_index_buffer(retire.id)
+    end
+    for _, v in ipairs(files) do
+      local ai, bi = 1, 1
+      for _, opr in ipairs(v.script) do
         if opr == EditToken.NOOP then
           local old_file = v.cur_files[ai]
           local new_file = v.new_files[bi]
-
-          -- Guard against nil entries that can occur during async race conditions (#395).
           if old_file and new_file then
-            local replace_noop = self.adapter:force_entry_refresh_on_noop(self.left, self.right)
-
-            -- Force-refresh recreates buffers for entries that include a
-            -- STAGE-rev side. STAGE buffers are diffview-virtual: edits to
-            -- them only apply to the index when the user runs `:write`, so
-            -- discarding unsaved edits here matches the documented
-            -- semantics of `actions.refresh_files({ force = true })`.
-            -- LOCAL buffers are intentionally excluded (the user can
-            -- `:edit!` them via the standard Vim mechanism), and
-            -- COMMIT/HEAD buffers have no editable state to drop.
-            if not replace_noop and opts.force then
-              for _, f in ipairs(old_file.layout:files()) do
-                if f.rev.type == RevType.STAGE then
-                  replace_noop = true
-                  break
-                end
-              end
-            end
-
-            -- Even with a stable path, rev endpoints can change on refresh
-            -- (e.g. symbolic revs like `master...@`). Replace the entry so
-            -- the displayed content comes from the latest rev pair.
-            if not replace_noop then
-              replace_noop = not (
-                same_rev(utils.tbl_access(old_file, "revs.a"), utils.tbl_access(new_file, "revs.a"))
-                and same_rev(
-                  utils.tbl_access(old_file, "revs.b"),
-                  utils.tbl_access(new_file, "revs.b")
-                )
-                and same_rev(
-                  utils.tbl_access(old_file, "revs.c"),
-                  utils.tbl_access(new_file, "revs.c")
-                )
-                and same_rev(
-                  utils.tbl_access(old_file, "revs.d"),
-                  utils.tbl_access(new_file, "revs.d")
-                )
-              )
-            end
-
-            -- A status change can flip a side's nulled state even when the
-            -- revs are identical (e.g. unstaging a newly added file: the
-            -- working entry goes "M" -> "?" and its a-side no longer has a
-            -- stage-0 blob). The NOOP path only copies `status` onto the old
-            -- entry; the Files' `nulled` flags are fixed at construction, so
-            -- the old a-side would keep showing — and try to reload — a blob
-            -- that no longer exists. Replace the entry instead.
-            if not replace_noop then
-              for _, sym in ipairs({ "a", "b", "c", "d" }) do
-                local of = old_file.layout:get_file_for(sym)
-                local nf = new_file.layout:get_file_for(sym)
-
-                if (of and of.nulled or false) ~= (nf and nf.nulled or false) then
-                  replace_noop = true
-                  break
-                end
-              end
-            end
-
-            if replace_noop then
+            if v.rebuild[old_file] then
               -- Preserve the user's cycled/set layout across the refresh:
               -- `get_updated_files` always builds new entries with the config
               -- default, so without this the layout silently resets to the
               -- default whenever `force_entry_refresh_on_noop` fires (jj on
-              -- any LOCAL-touching range: every tab_enter, focus_gained, poll,
+              -- any LOCAL-touching range: every index poll, staging action,
               -- or explicit `R` refresh).
               if new_file.layout.class ~= old_file.layout.class then
                 new_file:convert_layout(old_file.layout.class --[[@as Layout ]])
@@ -906,7 +887,9 @@ local update_files_impl = debounce.debounce_trailing(
               end
 
               old_file.status = new_file.status
-              old_file:validate_stage_buffers(index_stat)
+              if index_changed then
+                old_file:validate_stage_buffers()
+              end
 
               if new_head then
                 old_file:update_heads(new_head)
@@ -931,6 +914,9 @@ local update_files_impl = debounce.debounce_trailing(
                   if vim.b[f.bufnr].diffview_loaded then
                     f:dispose_buffer()
                   else
+                    if self.adapter:instanceof(GitAdapter.__get()) and not vim.bo[f.bufnr].modified then
+                      vim.cmd("checktime " .. f.bufnr)
+                    end
                     self.adapter:on_local_buffer_reused(f.bufnr)
                   end
                 end
@@ -998,7 +984,7 @@ local update_files_impl = debounce.debounce_trailing(
       end
     end
 
-    FileEntry.update_index_stat(self.adapter, index_stat)
+    self._index_mtime = index_stat and index_stat.mtime
     self.files:update_file_trees()
     self.panel:update_components()
     -- Clear the loading state before rendering so the first paint shows
@@ -1048,15 +1034,27 @@ local update_files_impl = debounce.debounce_trailing(
       or self.nulled
       or not (self.cur_layout and self.cur_layout:is_valid() and self.cur_layout:is_files_loaded())
 
-    if needs_reopen then
+    if not next_file and self.panel.hide_selected and self.files:len() > 0 then
+      if not self.nulled then
+        self:_null_layout()
+      end
+    elseif needs_reopen then
       local focus = self:_should_focus_diff(next_file)
-      self:set_file(next_file, focus, not self.initialized or nil)
+      local same_path = displayed and next_file and displayed.path == next_file.path
+      self:set_file(next_file, focus, not self.initialized or nil, same_path and foldlevel or nil)
+    elseif self.cur_layout:instanceof(Diff1Inline.__get()) then
+      await((self.cur_layout --[[@as Diff1Inline ]]):refresh_inline())
+      if cancelled() then
+        callback({ "The update was cancelled." })
+        return
+      end
     end
 
     -- Cursor positioning lives in the `file_open_new` listener; setting
     -- it here races the async file open and gets overwritten.
 
     self.update_needed = false
+    self._force_refresh = nil
     perf:time()
     logger:lvl(5):debug(perf)
     logger:fmt_info(
@@ -1068,7 +1066,7 @@ local update_files_impl = debounce.debounce_trailing(
     self.emitter:emit("files_updated", self.files)
 
     callback()
-  end)
+  end
 )
 
 ---Refresh the file list. See `update_files_impl` above for the heavy lifting.
@@ -1085,7 +1083,11 @@ function DiffView:update_files(opts, callback)
   if type(opts) ~= "table" then
     opts = {}
   end
-  return update_files_impl(self, opts, callback)
+  self.update_needed = true
+  -- A normal refresh can supersede an in-flight forced refresh. Carry the
+  -- explicit request to the winning refresh, within this tab visit only.
+  self._force_refresh = opts.force or self._force_refresh
+  return update_files_impl(self, { force = self._force_refresh }, callback)
 end
 
 ---Ensures there are files to load, and loads the null buffer otherwise.
@@ -1117,6 +1119,7 @@ function DiffView:init_event_listeners()
 
   -- Forward to global emitter so the User autocmd bridge can pick it up.
   self.emitter:on(EventName.FILES_STAGED, function(_, view)
+    require("diffview.lib").mark_other_views_dirty(view)
     DiffviewGlobal.emitter:emit("files_staged", view)
   end)
 end

@@ -2467,54 +2467,163 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
   callback(true, undo)
 end)
 
+---Read the immutable object whose hash will guard the next index write.
+---@param self GitAdapter
+---@param hash string
+---@param callback fun(err?: string[], lines?: string[], fileformat?: string, eol?: boolean)
+GitAdapter.read_blob = async.wrap(function(self, hash, callback)
+  local command = utils.vec_join(self:get_command(), "cat-file", "blob", hash)
+  vim.system(command, { cwd = self.ctx.toplevel }, vim.schedule_wrap(function(result)
+    if result.code ~= 0 then
+      callback({ result.stderr or "Failed to read index blob" })
+      return
+    end
+    -- Split the blob without losing a missing final newline or normalizing mixed
+    -- line endings. The same bytes must round-trip through an editable index pane.
+    local bytes = result.stdout
+    local crlf = bytes:find("\r\n", 1, true) and not bytes:find("[^\r]\n") and bytes:sub(1, 1) ~= "\n"
+    local lines = vim.split(bytes, crlf and "\r\n" or "\n", { plain = true })
+    local eol = bytes:sub(-1) == "\n"
+    if eol then
+      table.remove(lines)
+    end
+    callback(nil, lines, crlf and "dos" or "unix", eol)
+  end))
+end)
+
+---Refresh an editable stage-0 buffer, including one reused by a second view.
+---@param self GitAdapter
 ---@param file vcs.File
-function GitAdapter:stage_index_file(file)
+GitAdapter.refresh_index_buffer = async.void(function(self, file)
+  local buf = file.bufnr
+  if not buf or not api.nvim_buf_is_loaded(buf) or file.get_data or file.lfs_smudge then
+    return
+  end
+  if not vim.b[buf].diffview_blob_hash or vim.bo[buf].modified or not vim.bo[buf].modifiable then
+    return
+  end
+
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local hash = self:file_blob_hash(file.path)
+  if not hash or hash == vim.b[buf].diffview_blob_hash then
+    return
+  end
+
+  -- Read the exact object we observed, even if another hunk is staged mid-read.
+  local err, lines, fileformat, eol = await(self:read_blob(hash))
+  if err or not lines or self:file_blob_hash(file.path) ~= hash then
+    return
+  end
+
+  if
+    not file.active
+    or file.bufnr ~= buf
+    or not api.nvim_buf_is_loaded(buf)
+    or vim.bo[buf].modified
+    or not vim.bo[buf].modifiable
+    or api.nvim_buf_get_changedtick(buf) ~= tick
+  then
+    return
+  end
+
+  local File = require("diffview.vcs.file").File
+  if not config.get_config().diff_binaries and File._lines_look_binary(lines) then
+    file:dispose_buffer()
+    file.binary = true
+    return
+  end
+
+  local old = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local first, last_old, last_new = 1, #old, #lines
+  while first <= last_old and first <= last_new and old[first] == lines[first] do
+    first = first + 1
+  end
+  while last_old >= first and last_new >= first and old[last_old] == lines[last_new] do
+    last_old = last_old - 1
+    last_new = last_new - 1
+  end
+  if last_old >= first or last_new >= first then
+    api.nvim_buf_set_lines(buf, first - 1, last_old, false, utils.vec_slice(lines, first, last_new))
+  end
+  vim.bo[buf].fileformat = fileformat
+  vim.bo[buf].endofline = eol
+  vim.bo[buf].modified = false
+  local threshold = config.get_config().large_file_threshold
+  local large = threshold > 0 and #lines > threshold
+  if large ~= (vim.b[buf].diffview_disable_ts == true) then
+    vim.b[buf].diffview_disable_ts = large or nil
+    if large then
+      File.stop_large_buffer_highlighting(buf)
+    elseif vim.b[buf].diffview_resume_ts then
+      pcall(vim.treesitter.start, buf)
+      vim.b[buf].diffview_resume_ts = nil
+    end
+  end
+  vim.b[buf].diffview_blob_hash = hash
+end)
+
+---@param file vcs.File
+---@param buf? integer Buffer which received BufWriteCmd, possibly shared between views.
+function GitAdapter:stage_index_file(file, buf)
+  buf = buf or file.bufnr
+  local expected = vim.b[buf].diffview_blob_hash
   local out, code, err
   local temp = vim.fn.tempname()
 
   local ok, ret = pcall(function()
     api.nvim_exec_autocmds("BufWritePre", {
-      pattern = api.nvim_buf_get_name(file.bufnr),
+      pattern = api.nvim_buf_get_name(buf),
     })
 
-    vim.cmd("silent noautocmd keepalt '[,']write " .. temp)
+    api.nvim_buf_call(buf, function()
+      vim.cmd("silent noautocmd keepalt write " .. vim.fn.fnameescape(temp))
+    end)
 
-    out, code = self:exec_sync(
+    out, code, err = self:exec_sync(
       { "--literal-pathspecs", "hash-object", "-w", "--", pl:convert(temp) },
       self.ctx.toplevel
     )
 
     if code ~= 0 then
-      utils.err("Failed to write file blob into the object database. Aborting.")
-      return false
+      error("Failed to write file blob into the object database: " .. table.concat(err or {}, "\n"))
     end
 
     local blob_hash = out[1]
 
     out, code = self:exec_sync(
-      { "-c", "core.quotePath=false", "ls-files", "--stage", file.path },
+      { "--literal-pathspecs", "ls-files", "--stage", "--", file.path },
       self.ctx.toplevel
     )
-    local old_mode = out[1]:match("^(%d+)")
-
-    if not old_mode then
-      old_mode = vim.fn.executable(file.absolute_path) == 1 and "100755" or "100644"
+    local current_hash, stage, path
+    if code == 0 and out[1] then
+      current_hash, stage, path = out[1]:match("^%d+ (%x+) (%d+)\t(.+)$")
+    end
+    if stage ~= "0" or current_hash ~= expected then
+      error("The Git index changed. Your edits are still in the buffer. Review the index before writing.")
     end
 
-    out, code, err = self:exec_sync({ "update-index", "--index-info" }, {
+    -- Both blobs already exist. A binary patch names them exactly, so Git
+    -- verifies the old blob under its index lock before installing the new one.
+    -- ls-files C-quotes paths with special bytes; quote ordinary spaces too.
+    if path:sub(1, 1) ~= '"' then
+      path = '"' .. path .. '"'
+    end
+    local patch = fmt(
+      "diff --git %s %s\nindex %s..%s\nBinary files %s and %s differ\n",
+      path, path, expected, blob_hash, path, path
+    )
+    out, code, err = self:exec_sync({ "apply", "--cached", "-p0", "-" }, {
       cwd = self.ctx.toplevel,
-      writer = fmt("%s %s %d\t%s", old_mode, blob_hash, file.rev.stage, file.path),
+      writer = patch,
     })
-
     if code ~= 0 then
-      utils.err(utils.vec_join("Failed to update index!", err))
-      return false
+      error("Failed to write the Git index: " .. table.concat(err or {}, "\n"))
     end
 
-    file.blob_hash = blob_hash
-    vim.bo[file.bufnr].modified = false
+    vim.b[buf].diffview_blob_hash = blob_hash
+    vim.bo[buf].modified = false
     api.nvim_exec_autocmds("BufWritePost", {
-      pattern = api.nvim_buf_get_name(file.bufnr),
+      pattern = api.nvim_buf_get_name(buf),
     })
   end)
 

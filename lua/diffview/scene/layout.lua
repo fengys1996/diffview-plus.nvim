@@ -326,11 +326,20 @@ Layout.open_files = async.void(function(self, is_cancelled)
     return
   end
 
-  vim.cmd("diffoff!")
+  local keep_display = false
+  for _, win in ipairs(self.windows) do
+    if win:is_valid() and vim.b[api.nvim_win_get_buf(win.id)].diffview_retired then
+      keep_display = true
+      break
+    end
+  end
 
   local needs_load = not self:is_files_loaded()
-  if needs_load then
-    self:open_null()
+  if not keep_display then
+    vim.cmd("diffoff!")
+    if needs_load then
+      self:open_null()
+    end
   end
 
   local gen = (self._open_gen or 0) + 1
@@ -354,6 +363,9 @@ Layout.open_files = async.void(function(self, is_cancelled)
     return
   end
 
+  if keep_display then
+    vim.cmd("diffoff!")
+  end
   for _, win in ipairs(self.windows) do
     await(win:open_file(cancelled))
     if cancelled() then
@@ -468,6 +480,27 @@ function Layout:restore_winopts()
   for _, win in ipairs(self.windows) do
     win:_restore_winopts()
   end
+end
+
+---Resume buffer-local integrations without reopening windows or rebuilding folds.
+---@return boolean resumed
+function Layout:reattach_files()
+  if not self:is_valid() then
+    return false
+  end
+
+  for _, win in ipairs(self.windows) do
+    if not win:is_file_open() then
+      return false
+    end
+  end
+
+  for _, win in ipairs(self.windows) do
+    win:disable_context_plugins()
+    win:attach_file()
+    win:emit_buf_win_enter()
+  end
+  return true
 end
 
 function Layout:detach_files()

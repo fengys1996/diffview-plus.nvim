@@ -5,10 +5,10 @@ end
 local hl = require("diffview.hl")
 local lazy = require("diffview.lazy")
 
+local DiffView = lazy.access("diffview.scene.views.diff.diff_view", "DiffView") ---@type DiffView|LazyModule
 local StandardView = lazy.access("diffview.scene.views.standard.standard_view", "StandardView") ---@type StandardView|LazyModule
 local arg_parser = lazy.require("diffview.arg_parser") ---@module "diffview.arg_parser"
 local config = lazy.require("diffview.config") ---@module "diffview.config"
-local debounce = lazy.require("diffview.debounce") ---@module "diffview.debounce"
 local lib = lazy.require("diffview.lib") ---@module "diffview.lib"
 local utils = lazy.require("diffview.utils") ---@module "diffview.utils"
 local vcs = lazy.require("diffview.vcs") ---@module "diffview.vcs"
@@ -57,22 +57,6 @@ function M.init()
       M.emit("tab_enter")
     end,
   })
-  -- Throttle `FocusGained` so bursts of focus events can't drive
-  -- `refresh_files` faster than it can complete. The `focus_gained` flag lets
-  -- views opt out: the diff view refreshes (the working tree may have changed while
-  -- Neovim was in the background), while the file-history view ignores it
-  -- (rebuilding the whole log on every focus is costly and rarely reflects a
-  -- real change in commit history).
-  local refresh_files_throttled = debounce.throttle_trailing(500, true, function()
-    M.emit("refresh_files", { focus_gained = true })
-  end)
-  au("FocusGained", {
-    group = M.augroup,
-    pattern = "*",
-    callback = function(_)
-      refresh_files_throttled()
-    end,
-  })
   au("TabLeave", {
     group = M.augroup,
     pattern = "*",
@@ -95,8 +79,15 @@ function M.init()
   au("BufWritePost", {
     group = M.augroup,
     pattern = "*",
-    callback = function(_)
-      M.emit("buf_write_post")
+    callback = function(ev)
+      local path = api.nvim_buf_get_name(ev.buf)
+      M.emit("buf_write_post", path)
+      for _, view in ipairs(lib.views) do
+        ---@cast view DiffView
+        if view:instanceof(DiffView.__get()) and not view:is_cur_tabpage() and view:contains_path(path) then
+          view.update_needed = true
+        end
+      end
     end,
   })
   au("WinClosed", {

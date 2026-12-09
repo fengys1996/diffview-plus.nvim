@@ -408,6 +408,21 @@ function M.diffview_dir_diff(args)
   return v
 end
 
+---A mutation in this view also invalidates other diffs for the same worktree.
+---@param source DiffView
+function M.mark_other_views_dirty(source)
+  for _, view in ipairs(M.views) do
+    ---@cast view DiffView
+    if
+      view ~= source
+      and view:instanceof(DiffView.__get())
+      and view.adapter.ctx.dir == source.adapter.ctx.dir
+    then
+      view.update_needed = true
+    end
+  end
+end
+
 ---@param view View
 function M.add_view(view)
   if not M.has_view(view) then

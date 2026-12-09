@@ -88,6 +88,7 @@ end
 
 ---@param view DiffView
 return function(view)
+  local resumable_entry ---@type FileEntry?
   -- Set while a guarded `auto_close_on_empty` close aborted on a dirty stage
   -- buffer, so the next stage save retries the same gate silently.
   local auto_close_pending = nil
@@ -163,20 +164,38 @@ return function(view)
   return {
     tab_enter = function()
       local file = view.panel.cur_file
+      local previous = resumable_entry
+      resumable_entry = nil
       if file then
-        -- Suppress highlight_file to avoid expanding collapsed directories;
-        -- the panel cursor is restored separately below.
-        view:set_file(file, false, false)
+        if
+          file == previous
+          and file == view.cur_entry
+          and file.layout.class == view.cur_layout.class
+          and view.cur_layout:reattach_files()
+        then
+          view:update_conflict_count(file)
+        else
+          -- The panel cursor is restored separately, without expanding directories.
+          view:set_file(file, false, false)
+        end
       end
 
       view:restore_panel_cursor()
 
-      if view.ready then
+      if view.ready and view.update_needed then
         view:update_files()
       end
     end,
     tab_leave = function()
+      view._force_refresh = nil
       local file = view.panel.cur_file
+      -- A worker interrupted by TabLeave can finish off-tab without running
+      -- its post-open hooks. Only resume entries fully opened before leaving.
+      local opening = view:set_file_in_flight()
+      resumable_entry = nil
+      if file and file.opened and (not opening or opening:is_done()) then
+        resumable_entry = file
+      end
       view:save_panel_cursor()
 
       if file then
@@ -187,7 +206,7 @@ return function(view)
         f.layout:restore_winopts()
       end
     end,
-    buf_write_post = function()
+    buf_write_post = function(_, path)
       -- Saving a stage buffer clears the dirty flag that aborted a previous
       -- guarded auto-close; retry afterwards so `auto_close_on_empty` doesn't
       -- strand the user in an empty view. Use the silent path: the original
@@ -209,7 +228,11 @@ return function(view)
         end
       end
 
-      if view.adapter:has_local(view.left, view.right) then
+      if path and not view:contains_path(path) then
+        retry_auto_close()
+        return
+      end
+      if view.adapter:has_local(view.left, view.right) or view.right.type == RevType.STAGE then
         view.update_needed = true
         if api.nvim_get_current_tabpage() == view.tabpage then
           view:update_files(nil, retry_auto_close)
@@ -846,6 +869,7 @@ return function(view)
         end
       end
 
+      lib.mark_other_views_dirty(view)
       view:update_files()
     end),
     listing_style = function()
@@ -1149,6 +1173,11 @@ return function(view)
           view:set_file(target, false, true)
         else
           reconstrain_empty_panel(view.panel)
+        end
+      elseif not view.panel.hide_selected and view.nulled and not cur_file then
+        local target = view.panel:next_file()
+        if target then
+          view:set_file(target, false, true)
         end
       else
         reconstrain_empty_panel(view.panel)
