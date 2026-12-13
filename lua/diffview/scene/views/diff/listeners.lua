@@ -86,6 +86,19 @@ local function reconstrain_empty_panel(panel)
   end
 end
 
+-- A rename represents one index operation on two paths. A copy only
+-- changes its destination, so its source must stay staged.
+local function unstage_paths(files)
+  local paths = {}
+  for _, file in ipairs(files) do
+    if file.status == "R" and file.oldpath then
+      paths[#paths + 1] = file.oldpath
+    end
+    paths[#paths + 1] = file.path
+  end
+  return paths
+end
+
 ---@param view DiffView
 return function(view)
   local resumable_entry ---@type FileEntry?
@@ -662,7 +675,7 @@ return function(view)
           if file.kind == "working" or file.kind == "conflicting" then
             to_stage[#to_stage + 1] = file.path
           elseif file.kind == "staged" then
-            to_unstage[#to_unstage + 1] = file.path
+            to_unstage[#to_unstage + 1] = file
           end
         end
 
@@ -684,10 +697,10 @@ return function(view)
         end
 
         if #to_unstage > 0 then
-          if not view.adapter:reset_files(to_unstage) then
-            for _, path in ipairs(to_unstage) do
-              if not view.adapter:reset_files({ path }) then
-                failed[#failed + 1] = path
+          if not view.adapter:reset_files(unstage_paths(to_unstage)) then
+            for _, file in ipairs(to_unstage) do
+              if not view.adapter:reset_files(unstage_paths({ file })) then
+                failed[#failed + 1] = file.path
               end
             end
           end
@@ -711,7 +724,13 @@ return function(view)
         if item.kind == "working" or item.kind == "conflicting" then
           success = view.adapter:add_files({ item.path })
         elseif item.kind == "staged" then
-          success = view.adapter:reset_files({ item.path })
+          local files = { item }
+          if item._node and type(item.collapsed) == "boolean" then
+            files = vim.tbl_map(function(leaf)
+              return leaf.data
+            end, item._node:leaves())
+          end
+          success = #files > 0 and view.adapter:reset_files(unstage_paths(files))
         end
 
         if not success then

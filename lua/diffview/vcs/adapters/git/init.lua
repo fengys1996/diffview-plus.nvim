@@ -101,6 +101,16 @@ end
 
 function GitAdapter.pathspec_expand(toplevel, cwd, pathspec)
   local magic, pattern = GitAdapter.pathspec_split(pathspec)
+  -- Git's short "/" magic and long "top" magic anchor at the worktree root.
+  if magic:sub(1, 2) == ":(" then
+    for flag in magic:sub(3, -2):gmatch("[^,]+") do
+      if flag == "top" then
+        return pathspec
+      end
+    end
+  elseif magic:find("/", 1, true) then
+    return pathspec
+  end
   if not pl:is_abs(pattern) then
     pattern = pl:join(pl:relative(cwd, toplevel), pattern)
   end
@@ -160,12 +170,12 @@ function GitAdapter.get_repo_paths(path_args, cpath)
   local top_indicators = {}
 
   for _, path_arg in ipairs(path_args) do
-    for _, path in
-      ipairs(pl:vim_expand(path_arg, false, true) --[[@as string[] ]])
-    do
-      local magic, pattern = GitAdapter.pathspec_split(path)
-      pattern = pl:readlink(pattern) or pattern
-      table.insert(paths, magic .. pattern)
+    if GitAdapter.pathspec_split(path_arg) ~= "" then
+      paths[#paths + 1] = path_arg
+    else
+      for _, path in ipairs(pl:vim_expand(path_arg, false, true) --[[@as string[] ]]) do
+        paths[#paths + 1] = pl:readlink(path) or path
+      end
     end
   end
 
@@ -2390,7 +2400,6 @@ end
 GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback)
   local out, code
   local abs_path = pl:join(self.ctx.toplevel, path)
-  local rel_path = pl:vim_fnamemodify(abs_path, ":~")
 
   -- An unmerged index has multiple sources and no stage-0 version to restore.
   if kind == "conflicting" and not commit then
@@ -2428,54 +2437,14 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
     end
   end
   local exists_git = #out > 0
-  local local_stat, stat_err = uv.fs_lstat(abs_path)
-  if not local_stat and not (stat_err and stat_err:match("^ENOENT")) then
+  local restore = require("diffview.vcs.adapters.git.restore")
+  local remove_from_index = not exists_git and kind ~= "working" and kind ~= "conflicting"
+  local changes_index = (exists_git and source ~= nil) or remove_from_index
+  local captured, snapshot = pcall(restore.capture, self, path, changes_index)
+  if not captured then
+    utils.err(tostring(snapshot), true)
     callback(false)
     return
-  end
-  if local_stat and local_stat.type ~= "file" and local_stat.type ~= "link" then
-    callback(false)
-    return
-  end
-  local exists_local = local_stat ~= nil
-
-  if exists_local then
-    -- Write file blob into db
-    out, code =
-      self:exec_sync({ "hash-object", "--no-filters", "-w", "--", path }, self.ctx.toplevel)
-    if code ~= 0 then
-      utils.err(
-        "Failed to write file blob into the object database. Aborting file restoration.",
-        true
-      )
-      callback(false)
-      return
-    end
-  end
-
-  local undo
-  if exists_local then
-    local command =
-      utils.vec_join(self:get_command(), "-C", self.ctx.toplevel, "cat-file", "blob", out[1])
-    undo = fmt(
-      ":sp %s | %%!%s",
-      vim.fn.fnameescape(rel_path),
-      vim.fn.join(
-        vim.tbl_map(function(arg)
-          return vim.fn.shellescape(arg, 1)
-        end, command),
-        " "
-      )
-    )
-  else
-    undo = fmt(":call delete(%s)", vim.fn.string(abs_path))
-    if kind == "staged" then
-      undo = fmt(
-        ":!git -C %s --literal-pathspecs rm -- %s",
-        vim.fn.shellescape(self.ctx.toplevel, 1),
-        vim.fn.shellescape(path, 1)
-      )
-    end
   end
 
   -- Revert file
@@ -2494,7 +2463,7 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
       end
     end
 
-    if kind == "working" or kind == "conflicting" then
+    if not remove_from_index then
       -- File is untracked and has no history: delete it from fs.
       local ok, err = uv.fs_unlink(abs_path)
       if not ok then
@@ -2532,7 +2501,7 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
     end
   end
 
-  callback(true, undo)
+  callback(true, restore.undo_command(snapshot))
 end)
 
 ---Read the immutable object whose hash will guard the next index write.

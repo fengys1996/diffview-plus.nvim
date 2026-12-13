@@ -2330,6 +2330,11 @@ restore_entry                                   *diffview-actions-restore_entry*
             still gets backed up in the local git database, so it is
             reversible.
 
+            Git undo restores the working file (including a symbolic link)
+            and any stage-0 index entry changed by the operation. Run the
+            echoed command to apply it. If either version to be replaced has
+            changed again, the command stops before writing.
+
         For `file_history_view`:
 
             Revert the selected file to the state it was in, in the selected
