@@ -73,7 +73,7 @@ function PathLib:init(o)
   assert(vim.tbl_contains({ "unix", "windows" }, self.os), "Invalid OS type!")
   self._is_windows = self.os == "windows"
   self.sep = o.separator or (self._is_windows and "\\" or "/")
-  self.cwd = o.cwd and self:convert(o.cwd) or nil
+  self.cwd = o.cwd and self:_native(o.cwd) or nil
 end
 
 ---@private
@@ -83,7 +83,7 @@ function PathLib:_cwd()
   end
   -- Bind to a local so `assert`'s second return doesn't leak into `convert` as `sep`.
   local cwd = assert(uv.cwd(), "uv.cwd() failed")
-  return self:convert(cwd)
+  return self:_native(cwd)
 end
 
 ---Module-internal path normalisation. Intentionally not `---@private` so
@@ -94,14 +94,14 @@ function PathLib:_clean(...)
   local argc = select("#", ...)
 
   if argc == 1 and select(1, ...) ~= nil then
-    return self:convert(...)
+    return self:_native(...)
   end
 
   local paths = { ... }
 
   for i = 1, argc do
     if paths[i] ~= nil then
-      paths[i] = self:convert(paths[i])
+      paths[i] = self:_native(paths[i])
     end
   end
 
@@ -135,8 +135,9 @@ end
 ---Change the path separators in a path. Removes duplicate separators.
 ---@param path string
 ---@param sep? "/"|"\\"
+---@param native? boolean Only interpret native directory separators.
 ---@return string
-function PathLib:convert(path, sep)
+function PathLib:convert(path, sep, native)
   sep = sep or self.sep
   local prefix
   local p = tostring(path)
@@ -156,9 +157,15 @@ function PathLib:convert(path, sep)
     end
   end
 
-  p, _ = p:gsub("[\\/]+", sep)
+  p, _ = p:gsub(native and not self._is_windows and "/+" or "[\\/]+", sep)
 
   return (prefix or "") .. p
+end
+
+-- Git and the filesystem return native names. On POSIX a backslash is part
+-- of the filename, including when it occurs at the end of a directory name.
+function PathLib:_native(path)
+  return self:convert(path, self.sep, true)
 end
 
 ---Convert a path to use the appropriate path separators for the current OS.
@@ -194,7 +201,14 @@ end
 ---@return string
 function PathLib:absolute(path, cwd)
   path, cwd = self:_clean(path, cwd)
-  path = self:expand(path)
+  return self:absolute_file(self:expand(path), cwd)
+end
+
+---Resolve a filename supplied by the filesystem without expanding ~ or $VAR.
+---@param path string
+---@param cwd? string
+---@return string
+function PathLib:absolute_file(path, cwd)
   cwd = cwd or self:_cwd()
 
   if self:is_uri(path) then
@@ -365,7 +379,7 @@ function PathLib:join(...)
   for i = 1, table.maxn(segments) do
     local cur = segments[i]
     if cur and cur ~= "" then
-      if #ret > 0 and not ret:sub(-1, -1):match("[\\/]") then
+      if #ret > 0 and not ret:sub(-1):match(self._is_windows and "[\\/]" or "/") then
         ret = ret .. self.sep
       end
       ret = ret .. cur
@@ -531,7 +545,7 @@ function PathLib:realpath(path)
   local p = uv.fs_realpath(path)
 
   if p then
-    return self:convert(p)
+    return self:_native(p)
   end
 end
 
@@ -541,7 +555,7 @@ function PathLib:readlink(path)
   local p = uv.fs_readlink(path)
 
   if p then
-    return self:convert(p)
+    return self:_native(p)
   end
 end
 
@@ -553,17 +567,17 @@ end
 function PathLib:vim_expand(path, nosuf, list)
   if list then
     return vim.tbl_map(function(v)
-      return self:convert(v)
+      return self:_native(v)
     end, vim.fn.expand(path, nosuf, list) --[[@as string[] ]])
   end
 
-  return self:convert(vim.fn.expand(path, nosuf, list) --[[@as string ]])
+  return self:_native(vim.fn.expand(path, nosuf, list) --[[@as string ]])
 end
 
 ---@param path string
 ---@return string
 function PathLib:vim_fnamemodify(path, mods)
-  return self:convert(vim.fn.fnamemodify(path, mods))
+  return self:_native(vim.fn.fnamemodify(path, mods))
 end
 
 ---@param path string

@@ -165,6 +165,13 @@ describe("diffview.vcs.adapters.git.parser", function()
       assert.equals(5, entry.stats.deletions)
     end)
 
+    it("decodes Git-quoted paths on both sides of a rename", function()
+      local raw = ':100644 100644 abc1234 def5678 R100\t"old\\tname"\t"new\\012name\\\\10"'
+      local entry = parser.parse_namestat_entry(raw, "0\t0\t")
+      assert.equals("old\tname", entry.oldname)
+      assert.equals("new\nname\\10", entry.name)
+    end)
+
     it("parses a rename", function()
       local namestat = ":100644 100644 abc1234 def5678 R100\told/path.lua\tnew/path.lua"
       local numstat = "0\t0\told/path.lua"

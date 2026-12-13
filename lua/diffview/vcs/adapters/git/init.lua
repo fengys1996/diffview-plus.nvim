@@ -21,7 +21,7 @@ local utils = require("diffview.utils")
 local vcs_utils = require("diffview.vcs.utils")
 
 local api = vim.api
-local await, pawait = async.await, async.pawait
+local await = async.await
 local fmt = string.format
 local logger = DiffviewGlobal.logger
 local pl = lazy.access(utils, "path") --[[@as PathLib ]]
@@ -104,7 +104,7 @@ function GitAdapter.pathspec_expand(toplevel, cwd, pathspec)
   if not pl:is_abs(pattern) then
     pattern = pl:join(pl:relative(cwd, toplevel), pattern)
   end
-  return magic .. pl:convert(pattern)
+  return magic .. pl:_clean(pattern)
 end
 
 function GitAdapter.pathspec_modify(pathspec, mods)
@@ -1012,7 +1012,7 @@ function GitAdapter:history_scope(path_args, log_options)
   if not (path_args and #path_args == 1 and self.ctx.toplevel) then
     return { single_file = false }
   end
-  if pl:is_dir(path_args[1]) then
+  if pl:is_dir(pl:absolute_file(path_args[1], self.ctx.toplevel)) then
     return { single_file = false }
   end
   -- Resolve the pathspec to the actual tracked file. `path_args[1]` may
@@ -1023,8 +1023,8 @@ function GitAdapter:history_scope(path_args, log_options)
   -- ls-files call canonicalises to git's relative emission, so absolute
   -- and relative spellings of the same file also share a cache key.
   local out = self:exec_sync(
-    utils.vec_join("-c", "core.quotePath=false", "ls-files", "--", path_args),
-    self.ctx.toplevel
+    utils.vec_join("ls-files", "-z", "--", path_args),
+    { cwd = self.ctx.toplevel, stdout_nul = true }
   )
   if #out == 1 then
     return { single_file = true, path = out[1] }
@@ -1060,7 +1060,7 @@ function GitAdapter:is_single_file(path_args, lflags)
     end
   elseif path_args and self.ctx.toplevel then
     return #path_args == 1
-      and not pl:is_dir(path_args[1])
+      and not pl:is_dir(pl:absolute_file(path_args[1], self.ctx.toplevel))
       and #self:exec_sync(
           utils.vec_join("-c", "core.quotePath=false", "ls-files", "--", path_args),
           self.ctx.toplevel
@@ -1128,8 +1128,9 @@ end
 ---@param range? { [1]: integer, [2]: integer }
 ---@param paths string[]
 ---@param argo ArgObject
-function GitAdapter:file_history_options(range, paths, argo)
-  local cfile = pl:vim_expand("%")
+---@param range_file? string
+function GitAdapter:file_history_options(range, paths, argo, range_file)
+  local cfile = range_file or pl:vim_expand("%")
   cfile = pl:readlink(cfile) or cfile
 
   logger:fmt_debug("Found git top-level: %s", utils.str_quote(self.ctx.toplevel))
@@ -2391,17 +2392,57 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
   local abs_path = pl:join(self.ctx.toplevel, path)
   local rel_path = pl:vim_fnamemodify(abs_path, ":~")
 
-  -- Check if file exists in history
-  _, code = self:exec_sync(
-    { "cat-file", "-e", fmt("%s:%s", commit or (kind == "staged" and "HEAD") or "", path) },
-    self.ctx.toplevel
-  )
-  local exists_git = code == 0
-  local exists_local = pl:readable(abs_path)
+  -- An unmerged index has multiple sources and no stage-0 version to restore.
+  if kind == "conflicting" and not commit then
+    utils.err("Choose a merge side before restoring a conflicted file.", true)
+    callback(false)
+    return
+  end
+
+  local source = commit or (kind == "staged" and "HEAD" or nil)
+  if source == "HEAD" and not commit and not self:head_rev() then
+    source = GitRev.NULL_TREE_SHA
+  end
+  local probe = source and { "ls-tree", "-z", source, "--", path }
+    or { "ls-files", "--stage", "-z", "--", path }
+  out, code = self:exec_sync(utils.vec_join("--literal-pathspecs", probe), {
+    cwd = self.ctx.toplevel,
+    stdout_nul = true,
+  })
+  if code ~= 0 then
+    callback(false)
+    return
+  end
+  -- A literal directory pathspec still matches all its children. A restore
+  -- initiated on a single FileEntry must resolve to a single file version.
+  if out[1] then
+    local header, name = out[1]:match("^([^\t]+)\t(.*)$")
+    if
+      #out ~= 1
+      or name ~= path
+      or not header:match("^1[02]")
+      or (not source and not header:match(" 0$"))
+    then
+      callback(false)
+      return
+    end
+  end
+  local exists_git = #out > 0
+  local local_stat, stat_err = uv.fs_lstat(abs_path)
+  if not local_stat and not (stat_err and stat_err:match("^ENOENT")) then
+    callback(false)
+    return
+  end
+  if local_stat and local_stat.type ~= "file" and local_stat.type ~= "link" then
+    callback(false)
+    return
+  end
+  local exists_local = local_stat ~= nil
 
   if exists_local then
     -- Write file blob into db
-    out, code = self:exec_sync({ "hash-object", "-w", "--", path }, self.ctx.toplevel)
+    out, code =
+      self:exec_sync({ "hash-object", "--no-filters", "-w", "--", path }, self.ctx.toplevel)
     if code ~= 0 then
       utils.err(
         "Failed to write file blob into the object database. Aborting file restoration.",
@@ -2414,9 +2455,27 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
 
   local undo
   if exists_local then
-    undo = fmt(":sp %s | %%!git show %s", vim.fn.fnameescape(rel_path), out[1]:sub(1, 11))
+    local command =
+      utils.vec_join(self:get_command(), "-C", self.ctx.toplevel, "cat-file", "blob", out[1])
+    undo = fmt(
+      ":sp %s | %%!%s",
+      vim.fn.fnameescape(rel_path),
+      vim.fn.join(
+        vim.tbl_map(function(arg)
+          return vim.fn.shellescape(arg, 1)
+        end, command),
+        " "
+      )
+    )
   else
-    undo = fmt(":!git rm %s", vim.fn.fnameescape(path))
+    undo = fmt(":call delete(%s)", vim.fn.string(abs_path))
+    if kind == "staged" then
+      undo = fmt(
+        ":!git -C %s --literal-pathspecs rm -- %s",
+        vim.fn.shellescape(self.ctx.toplevel, 1),
+        vim.fn.shellescape(path, 1)
+      )
+    end
   end
 
   -- Revert file
@@ -2437,7 +2496,7 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
 
     if kind == "working" or kind == "conflicting" then
       -- File is untracked and has no history: delete it from fs.
-      local ok, err = pawait(pl.unlink, pl, abs_path)
+      local ok, err = uv.fs_unlink(abs_path)
       if not ok then
         utils.err({
           fmt("Failed to delete file '%s'! Aborting file restoration. Error message:", abs_path),
@@ -2448,15 +2507,24 @@ GitAdapter.file_restore = async.wrap(function(self, path, kind, commit, callback
       end
     else
       -- File only exists in index
-      out, code = self:exec_sync({ "rm", "-f", "--", path }, self.ctx.toplevel)
+      out, code =
+        self:exec_sync({ "--literal-pathspecs", "rm", "-f", "--", path }, self.ctx.toplevel)
+      if code ~= 0 then
+        callback(false)
+        return
+      end
     end
   else
     -- File exists in history: checkout
     out, code = self:exec_sync(
-      utils.vec_join("checkout", commit or (kind == "staged" and "HEAD" or nil), "--", path),
+      utils.vec_join("--literal-pathspecs", "checkout", source, "--", path),
       self.ctx.toplevel
     )
 
+    if code ~= 0 then
+      callback(false)
+      return
+    end
     await(async.scheduler())
     local bn = utils.find_file_buffer(abs_path)
     if bn then
@@ -2636,12 +2704,14 @@ function GitAdapter:stage_index_file(file, buf)
 end
 
 function GitAdapter:reset_files(paths)
-  local _, code = self:exec_sync(utils.vec_join("reset", "--", paths), self.ctx.toplevel)
+  local _, code =
+    self:exec_sync(utils.vec_join("--literal-pathspecs", "reset", "--", paths), self.ctx.toplevel)
   return code == 0
 end
 
 function GitAdapter:add_files(paths)
-  local _, code = self:exec_sync(utils.vec_join("add", "--", paths), self.ctx.toplevel)
+  local _, code =
+    self:exec_sync(utils.vec_join("--literal-pathspecs", "add", "--", paths), self.ctx.toplevel)
   return code == 0
 end
 
@@ -2661,8 +2731,8 @@ function GitAdapter:show_untracked(opt)
 
   -- Check the user provided flag options
   if opt.dv_opt then
-    if type(opt.dv_opt.show_untracked) == "boolean" and not opt.dv_opt.show_untracked then
-      return false
+    if type(opt.dv_opt.show_untracked) == "boolean" then
+      return opt.dv_opt.show_untracked
     end
   end
 
@@ -2685,6 +2755,7 @@ GitAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, op
   local rename_flag = rename_threshold and ("-M" .. rename_threshold .. "%") or nil
 
   local namestat_job = Job({
+    stdout_nul = true,
     command = self:bin(),
     args = utils.vec_join(
       self:args(),
@@ -2699,6 +2770,7 @@ GitAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, op
     log_opt = log_opt,
   })
   local numstat_job = Job({
+    stdout_nul = true,
     command = self:bin(),
     args = utils.vec_join(
       self:args(),
@@ -2729,11 +2801,9 @@ GitAdapter.tracked_files = async.wrap(function(self, left, right, args, kind, op
     end
 
     -- Both jobs use `-z` for NUL-delimited output, which is safe for
-    -- filenames containing tabs or newlines.  Reassemble stdout into a
-    -- single string and split on NUL.
-    local namestat_fields =
-      vim.split(table.concat(namestat_job.stdout, "\n"), "\0", { plain = true })
-    local numstat_fields = vim.split(table.concat(numstat_job.stdout, "\n"), "\0", { plain = true })
+    -- filenames containing tabs or newlines.
+    local namestat_fields = namestat_job.stdout
+    local numstat_fields = numstat_job.stdout
 
     -- Parse NUL-delimited --name-status: status\0name[\0oldname]\0...
     namestat_entries = {}
@@ -2891,13 +2961,15 @@ GitAdapter.untracked_files = async.wrap(function(self, left, right, opt, callbac
     command = self:bin(),
     args = utils.vec_join(
       self:args(),
-      "-c",
-      "core.quotePath=false",
       "ls-files",
+      "-z",
       "--others",
-      "--exclude-standard"
+      "--exclude-standard",
+      "--",
+      self.ctx.path_args
     ),
     cwd = self.ctx.toplevel,
+    stdout_nul = true,
     log_opt = { label = "GitAdapter:untracked_files()" },
   })
 
@@ -2961,6 +3033,7 @@ function GitAdapter:is_binary(path, rev)
   end
 
   local cmd = {
+    "--literal-pathspecs",
     "-c",
     "submodule.recurse=false",
     "-c",
@@ -2969,7 +3042,7 @@ function GitAdapter:is_binary(path, rev)
     "-I",
     "--name-only",
     "-e",
-    ".",
+    "^",
   }
   if rev.type == RevType.LOCAL then
     cmd[#cmd + 1] = "--untracked"
@@ -2983,7 +3056,20 @@ function GitAdapter:is_binary(path, rev)
   utils.vec_push(cmd, "--", path)
 
   local _, code = self:exec_sync(cmd, { cwd = self.ctx.toplevel, silent = true })
-  return code ~= 0
+  if code ~= 1 then
+    return code ~= 0
+  end
+
+  -- Even ^ needs a line to match. A zero-byte file is editable text.
+  if rev.type == RevType.LOCAL then
+    local stat = pl:stat(pl:join(self.ctx.toplevel, path))
+    return not (stat and stat.type == "file" and stat.size == 0)
+  end
+  local size, status = self:exec_sync(
+    { "cat-file", "-s", fmt("%s:%s", rev:object_name(), path) },
+    { cwd = self.ctx.toplevel, silent = true }
+  )
+  return status ~= 0 or size[1] ~= "0"
 end
 
 GitAdapter.flags = {

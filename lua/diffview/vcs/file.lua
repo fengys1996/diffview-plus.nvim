@@ -108,7 +108,7 @@ File.bufopts = {
 function File:init(opt)
   self.adapter = opt.adapter
   self.path = opt.path
-  self.absolute_path = pl:absolute(opt.path, opt.adapter.ctx.toplevel)
+  self.absolute_path = pl:absolute_file(opt.path, opt.adapter.ctx.toplevel)
   self.parent_path = pl:parent(opt.path) or ""
   self.basename = pl:basename(opt.path)
   self.extension = pl:extension(opt.path) or ""

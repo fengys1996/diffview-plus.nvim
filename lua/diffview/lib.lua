@@ -45,6 +45,7 @@ function M.find_existing_view(adapter, rev_arg, path_args, left, right)
     if
       DiffView.__get():ancestorof(view)
       and view.adapter.ctx.toplevel == adapter.ctx.toplevel
+      and view.adapter.ctx.dir == adapter.ctx.dir
       and view.rev_arg == rev_arg
       and vim.deep_equal(view.path_args or {}, path_args or {})
       and same_rev(view.left, left)
@@ -56,7 +57,44 @@ function M.find_existing_view(adapter, rev_arg, path_args, left, right)
   return nil
 end
 
-function M.diffview_open(args)
+---@param argo ArgObject
+---@param paths string[]
+---@param saved? diffview.session.ViewEntry
+---@return string?, VCSAdapter?
+local function command_adapter(argo, paths, saved)
+  if saved and saved.git_paths then
+    -- The saved pathspecs have already been expanded relative to this root.
+    local err, adapter = vcs.get_adapter({
+      top_indicators = { saved.git_cpath or saved.toplevel },
+      cmd_ctx = {
+        adapter_kind = "git",
+        path_args = saved.git_paths,
+        cpath = saved.git_cpath or saved.toplevel,
+      },
+    })
+    if
+      adapter
+      and (
+        adapter.ctx.toplevel ~= saved.toplevel
+        or (saved.git_cpath and adapter.ctx.dir ~= saved.git_cpath)
+      )
+    then
+      return "The saved Git repository is no longer available: " .. saved.toplevel
+    end
+    return err, adapter
+  end
+  return vcs.get_adapter({
+    cmd_ctx = {
+      path_args = paths,
+      cpath = argo:get_flag("C", { no_empty = true, expand = true }) --[[@as string? ]] or (saved and saved.toplevel),
+      adapter_kind = argo:get_flag("adapter", { no_empty = true }) --[[@as string? ]],
+    },
+  })
+end
+
+---@param args string[]
+---@param saved? diffview.session.ViewEntry
+function M.diffview_open(args, saved)
   local default_args = config.get_config().default_args.DiffviewOpen
   local argo = arg_parser.parse(utils.flatten({ default_args, args }))
   local rev_arg = argo.args[1]
@@ -69,17 +107,7 @@ function M.diffview_open(args)
     " "
   ))
 
-  local err, adapter = vcs.get_adapter({
-    cmd_ctx = {
-      path_args = argo.post_args,
-      cpath = argo:get_flag("C", { no_empty = true, expand = true }) --[[@as string? ]],
-      -- `--adapter=<kind>` pins the search to one adapter (`config_key`)
-      -- so a caller that assembled a Git-flavoured rev arg is not
-      -- re-dispatched to Jujutsu/Hg in a colocated repo. See
-      -- `vcs.init.get_adapter.Opt.Cmd_Ctx.adapter_kind`.
-      adapter_kind = argo:get_flag("adapter", { no_empty = true }) --[[@as string? ]],
-    },
-  })
+  local err, adapter = command_adapter(argo, argo.post_args, saved)
 
   if err then
     utils.err(err)
@@ -137,7 +165,8 @@ end
 
 ---@param range? { [1]: integer, [2]: integer }
 ---@param args string[]
-function M.file_history(range, args)
+---@param saved? diffview.session.ViewEntry
+function M.file_history(range, args, saved)
   local default_args = config.get_config().default_args.DiffviewFileHistory
   local argo = arg_parser.parse(utils.flatten({ default_args, args }))
 
@@ -149,12 +178,7 @@ function M.file_history(range, args)
     " "
   ))
 
-  local err, adapter = vcs.get_adapter({
-    cmd_ctx = {
-      path_args = argo.args,
-      cpath = argo:get_flag("C", { no_empty = true, expand = true }) --[[@as string? ]],
-    },
-  })
+  local err, adapter = command_adapter(argo, argo.args, saved)
 
   if err then
     utils.err(err)
@@ -163,7 +187,8 @@ function M.file_history(range, args)
 
   ---@cast adapter -?
 
-  local log_options = adapter:file_history_options(range, adapter.ctx.path_args, argo)
+  local log_options =
+    adapter:file_history_options(range, adapter.ctx.path_args, argo, saved and saved.range_file)
 
   if log_options == nil then
     return
@@ -235,7 +260,7 @@ function M.file_history(range, args)
 
   table.insert(M.views, v)
   -- See `M.diffview_open` for why recording happens here.
-  session.record_view(v, "file_history", args, range)
+  session.record_view(v, "file_history", args, range, saved and saved.range_file)
   logger:debug("FileHistoryView instantiation successful!")
 
   return v

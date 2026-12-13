@@ -410,13 +410,6 @@ return function(view)
         return
       end
 
-      local bufid = utils.find_file_buffer(item.path)
-
-      if bufid and vim.bo[bufid].modified then
-        utils.err("The file is open with unsaved changes! Aborting file restoration.")
-        return
-      end
-
       await(vcs_utils.restore_file(view.adapter, item.path, item.kind, item.commit.hash))
     end),
   }

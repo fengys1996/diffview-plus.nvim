@@ -56,7 +56,7 @@ function M.get_adapter(opt)
   end
 
   for _, kind in ipairs(adapter_kinds) do
-    local path_args
+    local path_args = opt.cmd_ctx.path_args
     local top_indicators = opt.top_indicators
 
     if not kind.bootstrap.done then

@@ -334,6 +334,7 @@ function M.str_quote(s, opt)
 end
 
 ---@class utils.job.Opt
+---@field stdout_nul? boolean Read stdout as NUL-terminated records.
 ---@field cwd? string Working directory of the job.
 ---@field writer? string|string[] Something that will write to the stdin of this job.
 ---@field silent? boolean Suppress log output.
@@ -360,6 +361,7 @@ function M.job(cmd, cwd_or_opt)
     retry = opt.retry,
     fail_cond = opt.fail_on_empty and Job.FAIL_COND.on_empty or nil,
     writer = opt.writer,
+    stdout_nul = opt.stdout_nul,
     log_opt = vim.tbl_extend("keep", opt.log_opt or {}, {
       silent = opt.silent,
       debuginfo = debug.getinfo(2, "Sl"),
@@ -1096,7 +1098,7 @@ end
 ---@param path string
 ---@param opt? ListBufsSpec
 function M.find_file_buffer(path, opt)
-  local p = M.path:absolute(path)
+  local p = M.path:absolute_file(path)
   for _, id in ipairs(M.list_bufs(opt)) do
     if p == vim.api.nvim_buf_get_name(id) then
       return id

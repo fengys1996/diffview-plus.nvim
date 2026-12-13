@@ -466,8 +466,9 @@ end
 ---@param range? { [1]: integer, [2]: integer }
 ---@param paths string[]
 ---@param argo ArgObject
+---@param range_file? string Original buffer path when replaying a range.
 ---@return string[] # Options to show file history
-function VCSAdapter:file_history_options(range, paths, argo)
+function VCSAdapter:file_history_options(range, paths, argo, range_file)
   oop.abstract_stub()
 end
 

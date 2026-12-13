@@ -39,6 +39,7 @@ local M = {}
 ---@field p_out uv_pipe_t
 ---@field p_err uv_pipe_t
 ---@field p_in? uv_pipe_t
+---@field stdout_nul boolean # Buffered stdout consists of NUL-terminated records.
 ---@field buffered_std boolean
 ---@field on_stdout_listeners diffview.Job.OnOutCallback[]
 ---@field on_stderr_listeners diffview.Job.OnOutCallback[]
@@ -87,6 +88,7 @@ function Job:init(opt)
   self.cwd = opt.cwd
   self.env = opt.env and prepare_env(opt.env) or prepare_env(uv.os_environ())
   self.retry = opt.retry or 0
+  self.stdout_nul = opt.stdout_nul or false
   self.writer = opt.writer
   self.buffered_std = utils.sate(opt.buffered_std, true)
   self.on_stdout_listeners = {}
@@ -326,7 +328,11 @@ Job.start = async.wrap(function(self, callback)
     try_close(self.p_in)
 
     if self.buffered_std then
-      self.stdout = process_chunks(self.stdout)
+      if self.stdout_nul then
+        self.stdout = vim.split(table.concat(self.stdout), "\0", { plain = true, trimempty = true })
+      else
+        self.stdout = process_chunks(self.stdout)
+      end
       self.stderr = process_chunks(self.stderr)
     end
 

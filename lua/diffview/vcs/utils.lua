@@ -244,11 +244,19 @@ end, 7)
 ---@param path string
 ---@param kind vcs.FileKind
 ---@param commit? string
-M.restore_file = async.void(function(adapter, path, kind, commit)
+M.restore_file = async.wrap(function(adapter, path, kind, commit, callback)
+  local buf = utils.find_file_buffer(utils.path:absolute_file(path, adapter.ctx.toplevel))
+  if buf and vim.bo[buf].modified then
+    utils.warn(fmt("Skipping '%s': file has unsaved changes.", path))
+    callback(false)
+    return
+  end
+
   local ok, undo = await(adapter:file_restore(path, kind, commit))
 
   if not ok then
     utils.err("Failed to revert file! See ':DiffviewLog' for details.", true)
+    callback(false)
     return
   end
 
@@ -257,6 +265,7 @@ M.restore_file = async.void(function(adapter, path, kind, commit)
 
   logger:info(msg)
   utils.info(msg, true)
+  callback(true)
 end)
 
 --[[

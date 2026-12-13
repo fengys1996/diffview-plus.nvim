@@ -198,7 +198,10 @@ end
 ---@field tabpage_order integer Sort key so restored views come back in their original tab order.
 ---@field selected_file? string Repo-relative path of the active file (`DiffviewOpen` only).
 ---@field cursor_map? table<string, table> Repo-relative path → the cursor and viewport of every file visited at save time. The loose type is deliberate: this is whatever the sidecar holds. `sanitize_cursor_map` turns it into `StandardView.CarryState`s on read.
----@field toplevel? string Repo root, for debugging.
+---@field toplevel? string Repo root for restoring command context.
+---@field git_paths? string[] Resolved, root-relative Git pathspecs.
+---@field git_cpath? string Git directory of a separately located snapshot.
+---@field range_file? string File used for a line-range history.
 
 ---Absolute paths of LOCAL buffers the prior diffview session created
 ---(via `File.created_bufs`), so restore can unlist them without touching
@@ -242,7 +245,13 @@ local function capture_view(view)
   }
 
   if view.adapter and view.adapter.ctx then
-    entry.toplevel = view.adapter.ctx.toplevel
+    local ctx = view.adapter.ctx
+    entry.toplevel = ctx.toplevel
+    if view.adapter.config_key == "git" then
+      entry.git_paths = ctx.path_args or {}
+      entry.git_cpath = ctx.git_override and ctx.dir or nil
+      entry.range_file = rec.range_file
+    end
   end
 
   -- `selected_file` is `DiffView`-only and feeds the constructor on
@@ -442,7 +451,7 @@ local function restore_diffview_entry(lib, entry)
   if type(entry.args) ~= "table" then
     return
   end
-  local create_ok, view = pcall(lib.diffview_open, entry.args)
+  local create_ok, view = pcall(lib.diffview_open, entry.args, entry)
   if not create_ok then
     warn_failed(view)
     return
@@ -475,7 +484,7 @@ local function restore_file_history_entry(lib, entry)
     return
   end
   local range = type(entry.range) == "table" and entry.range or nil
-  local create_ok, view = pcall(lib.file_history, range, entry.args)
+  local create_ok, view = pcall(lib.file_history, range, entry.args, entry)
   if not create_ok then
     warn_failed(view)
     return
@@ -574,7 +583,8 @@ end
 ---@param kind "diffview_open"|"file_history"
 ---@param args string[]
 ---@param range? integer[]
-function M.record_view(view, kind, args, range)
+---@param range_file? string
+function M.record_view(view, kind, args, range, range_file)
   if not view then
     return
   end
@@ -582,6 +592,7 @@ function M.record_view(view, kind, args, range)
     kind = kind,
     args = vim.deepcopy(args or {}),
     range = range and vim.deepcopy(range) or nil,
+    range_file = range and (range_file or api.nvim_buf_get_name(0)) or nil,
   }
 end
 

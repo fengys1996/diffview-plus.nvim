@@ -104,6 +104,23 @@ end
 ---@field oldname? string
 ---@field stats? { additions: integer, deletions: integer }
 
+-- Git still C-quotes tabs, newlines and double quotes with core.quotePath=false.
+local escapes = { a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v" }
+
+local function unquote_path(path)
+  if not path or path:sub(1, 1) ~= '"' then
+    return path
+  end
+  return (
+    path:sub(2, -2):gsub("\\(.)([0-7]?[0-7]?)", function(char, digits)
+      if char:match("[0-3]") and #digits == 2 then
+        return string.char(tonumber(char .. digits, 8))
+      end
+      return (escapes[char] or char) .. digits
+    end)
+  )
+end
+
 ---Parse a single namestat + numstat line pair into structured data.
 ---@param namestat_line string
 ---@param numstat_line string
@@ -154,8 +171,8 @@ function M.parse_namestat_entry(namestat_line, numstat_line)
 
   return {
     status = status,
-    name = name,
-    oldname = oldname,
+    name = unquote_path(name),
+    oldname = unquote_path(oldname),
     stats = stats,
   }
 end

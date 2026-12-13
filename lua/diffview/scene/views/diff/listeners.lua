@@ -812,11 +812,7 @@ return function(view)
         -- Batch restore selected files.
         local restored_count = 0
         for _, file in ipairs(selected) do
-          local bufid = utils.find_file_buffer(file.path)
-          if bufid and vim.bo[bufid].modified then
-            utils.warn(("Skipping '%s': file has unsaved changes."):format(file.path))
-          else
-            await(vcs_utils.restore_file(view.adapter, file.path, file.kind, commit))
+          if await(vcs_utils.restore_file(view.adapter, file.path, file.kind, commit)) then
             restored_count = restored_count + 1
           end
         end
@@ -845,11 +841,7 @@ return function(view)
           for _, leaf in ipairs(leaves) do
             local file = leaf.data
             if file and file.path then
-              local bufid = utils.find_file_buffer(file.path)
-              if bufid and vim.bo[bufid].modified then
-                utils.warn(("Skipping '%s': file has unsaved changes."):format(file.path))
-              else
-                await(vcs_utils.restore_file(view.adapter, file.path, file.kind, commit))
+              if await(vcs_utils.restore_file(view.adapter, file.path, file.kind, commit)) then
                 restored_count = restored_count + 1
               end
             end
@@ -859,12 +851,6 @@ return function(view)
             utils.info(("Restored %d file(s)."):format(restored_count))
           end
         else
-          local bufid = utils.find_file_buffer(item.path)
-          if bufid and vim.bo[bufid].modified then
-            utils.err("The file is open with unsaved changes! Aborting file restoration.")
-            return
-          end
-
           await(vcs_utils.restore_file(view.adapter, item.path, item.kind, commit))
         end
       end
