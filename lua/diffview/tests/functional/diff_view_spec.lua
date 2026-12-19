@@ -42,6 +42,58 @@ describe("diffview.scene.views.diff.DiffView", function()
   end)
 
   describe("update_files", function()
+    it("refreshes on explicit reopen without overwriting local edits", test_utils.async_test(function()
+      local repo = test_utils.init_repo()
+      local other_tab = vim.api.nvim_get_current_tabpage()
+      local view, buf
+      local ok, err = pcall(function()
+        config.get_config().watch_index = false
+        test_utils.write(repo, "a.txt", { "base" })
+        test_utils.commit(repo, "base")
+        buf = vim.fn.bufadd(repo .. "/a.txt")
+        vim.fn.bufload(buf)
+        local function content()
+          return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+        end
+        local function open()
+          require("diffview").open({ "-C" .. repo })
+          return require("diffview.lib").get_current_view()
+        end
+
+        test_utils.write(repo, "a.txt", { "first change" })
+        view = open()
+        assert.is_true(vim.wait(3000, function()
+          return view.initialized and content() == "first change"
+        end))
+
+        vim.api.nvim_set_current_tabpage(other_tab)
+        test_utils.write(repo, "a.txt", { "second external change" })
+        test_utils.write(repo, "b.txt", { "new file" })
+        run({ "git", "add", "b.txt" }, repo)
+        assert.is_true(open() == view)
+        assert.is_true(vim.wait(3000, function()
+          return #view.files.staged == 1 and content() == "second external change"
+        end))
+
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved" })
+        test_utils.write(repo, "a.txt", { "third change" })
+        run({ "git", "reset", "--", "b.txt" }, repo)
+        assert.is_true(open() == view)
+        assert.is_true(vim.wait(3000, function()
+          return #view.files.staged == 0
+        end))
+        eq("unsaved", content())
+      end)
+      close_view(view)
+      if buf and vim.api.nvim_buf_is_valid(buf) then
+        vim.api.nvim_buf_delete(buf, { force = true })
+      end
+      cleanup_repo(repo)
+      if not ok then
+        error(err)
+      end
+    end))
+
     it("keeps individual folds when returning to the diff tab", test_utils.async_test(function()
       local repo = test_utils.init_repo()
       local other_tab = vim.api.nvim_get_current_tabpage()

@@ -524,12 +524,10 @@ function VCSAdapter:force_entry_refresh_on_noop(left, right)
   return false
 end
 
----Called when `_create_local_buffer` reuses an existing buffer. Adapters
----whose VCS rewrites working-copy files (e.g. jj) should override this to
----ensure the buffer content reflects the current state on disk.
+---Synchronize a reused working-tree buffer when opening or refreshing a diff.
 ---@param bufnr integer
 function VCSAdapter:on_local_buffer_reused(bufnr)
-  -- Default: no-op. Git and Hg do not rewrite working-copy files.
+  -- Default: no-op.
 end
 
 ---Restore a file to the requested state

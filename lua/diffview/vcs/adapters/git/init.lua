@@ -2992,6 +2992,14 @@ function GitAdapter:has_local(left, right)
   return left.type == RevType.LOCAL or right.type == RevType.LOCAL
 end
 
+---@param bufnr integer
+function GitAdapter:on_local_buffer_reused(bufnr)
+  if vim.bo[bufnr].modified then
+    return
+  end
+  vim.cmd("checktime " .. bufnr)
+end
+
 ---Strange trick to check if a file is binary using only git.
 ---@param path string
 ---@param rev Rev

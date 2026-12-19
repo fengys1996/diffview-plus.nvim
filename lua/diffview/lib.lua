@@ -127,6 +127,7 @@ function M.diffview_open(args, saved)
     M.find_existing_view(adapter, rev_arg, adapter.ctx.path_args, opts.left, opts.right)
   if existing and existing.tabpage and api.nvim_tabpage_is_valid(existing.tabpage) then
     api.nvim_set_current_tabpage(existing.tabpage)
+    existing:update_files()
     logger:debug("Switched to existing DiffView")
     return existing
   end
