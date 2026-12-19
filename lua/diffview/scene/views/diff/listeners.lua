@@ -1080,6 +1080,7 @@ return function(view)
     end,
     focus_files = function()
       view.panel:focus()
+      view.panel:highlight_cur_file()
     end,
     toggle_files = function()
       view.panel:toggle(true)

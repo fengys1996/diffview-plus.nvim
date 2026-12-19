@@ -438,6 +438,22 @@ describe("diffview.scene.views.diff.DiffView", function()
         cleanup_repo(repo)
       end))
 
+      it("refocuses the current entry when the panel cursor is on its staged counterpart", function()
+        local panel = view.panel
+        local current = view.cur_entry
+        local generation = view._refresh_generation
+        panel:focus()
+        panel:highlight_file(view.files.staged[1])
+        assert.is_true(panel:get_item_at_cursor() == view.files.staged[1])
+        vim.api.nvim_set_current_win(view.cur_layout.b.id)
+
+        view.emitter:emit("focus_files")
+
+        eq(panel.winid, vim.api.nvim_get_current_win())
+        assert.is_true(panel:get_item_at_cursor() == current)
+        eq(generation, view._refresh_generation)
+      end)
+
       it("preserves an edited index pane when external staging removes the working entry", function()
         local buf = view.cur_layout.a.file.bufnr
         vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "my edit" })
